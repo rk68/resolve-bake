@@ -1,0 +1,22 @@
+[project]
+name = "resolve-bake"
+version = "0.1.0"
+description = "Build the effect layers free DaVinci Resolve can't make: tracked face light, glow, denoise, melts, light streaks, plus timing and export checks"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["numpy>=2", "opencv-python-headless>=4.10,<5"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+resolve-bake = "resolve_bake.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

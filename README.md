@@ -1,0 +1,152 @@
+# resolve-bake
+
+Command line tools that make effect layers for the **free** edition of DaVinci Resolve. Each one reads your clip or a render, does the work outside Resolve, and writes a ProRes file that you put on a track above the shot. There are also tools to check that a layer really sits on the right frame, and to make upload copies.
+
+## Why
+
+Noise reduction and several effects are only in the paid Studio edition. Others, like a tracked window on a face, work in the free one but only by hand, so a script can't build them. A finished layer works everywhere: it plays back without rendering, and you can still change its strength in Resolve with the opacity slider or a colour node.
+
+The catch is that a baked layer belongs to one cut and one zoom. Move either and it no longer lines up. That is why half of these tools measure things.
+
+## The tools
+
+| | |
+|---|---|
+| `person` | outlines a person and follows their head (macOS) |
+| `facelight` | a soft layer on someone's face that follows them |
+| `glow` | halos around lights, blacks stay black, kept off the person |
+| `denoise` | averages lined-up neighbour frames |
+| `melt` | blurs one clip into another, or into black |
+| `streaks` | slow-shutter look for moving traffic, the rest stays sharp |
+| `fit` | measures the zoom and position a clip has in your timeline |
+| `timing` | tells you if a clip or layer is a frame or more out |
+| `focus` | finds when a clip comes into focus |
+| `compare` | what changed between two renders, and what got worse |
+| `stale` | which layers must be rebuilt after you changed the edit |
+| `export` | upload copies from a master, checked against it |
+
+## Install
+
+You need Python 3.11 or newer and [ffmpeg](https://ffmpeg.org) with x264. `person` also needs macOS with Apple's command line tools (`xcode-select --install`).
+
+```
+git clone https://github.com/rk68/resolve-bake
+cd resolve-bake
+pip install .
+```
+
+## How frames are counted
+
+From 0, everywhere. `--start` is a frame of the clip. `--timeline-start` is a frame of the timeline, counted from its beginning, not its timecode. The clip and the timeline must have the same frame rate, and the clip must play at normal speed.
+
+"Render" below means an export of your timeline. A small one is fine for measuring; use a full-size, high-quality one for `glow`, which is built from its picture.
+
+## Examples
+
+**Find out where a clip sits.** If you zoomed or moved a clip, measure it first. Give the result to the other tools with `--placement`.
+
+```
+resolve-bake fit shot.mov render.mp4 shot.place.json --start 120 --frames 80 --timeline-start 400
+```
+
+Moves with easing may need `--degree 3` or `4`; use `--degree free` for a stabilised clip.
+
+**Check the frame.** A layer that is one frame out looks fine on a still shot and wobbles on a moving one.
+
+```
+resolve-bake timing shot.mov render.mp4 --start 120 --frames 80 --timeline-start 400
+```
+
+**Light a face.** Put the layer above the shot and copy the shot's grade onto it, but not its zoom, which is already in the layer. Then raise the offset or gain on the layer. Keep it under about half a stop, or it starts to look like a halo.
+
+```
+resolve-bake person shot.mov who --start 120 --frames 80 --timeline-start 400 --placement shot.place.json --size 3840x2160
+resolve-bake facelight shot.mov who face.mov --start 120 --frames 80 --timeline-start 400 --placement shot.place.json --size 3840x2160
+```
+
+If no face is found (turned away, very dark), say where the head is in the first frame: `--head 0.4,0.3,0.1,0.15` (x, y, width, height as fractions).
+
+**Glow.** Make it from a render without the glow track, put it on top, set its composite mode to Add, and use the opacity as the strength. `--person` keeps it off someone standing in front of the lights; that folder has to come from the same render.
+
+```
+resolve-bake person render.mov who-render --start 400 --frames 80
+resolve-bake glow render.mov glow.mov --start 400 --frames 80 --person who-render
+```
+
+**Remove noise.** Replaces the shot; copy the grade and the zoom onto it.
+
+```
+resolve-bake denoise shot.mov clean.mov --start 120 --frames 80
+```
+
+**Melt two shots together,** or leave out `--into` to end on black. Use `--curve flog2` for ungraded Fujifilm F-Log2 footage. With `--split` the second shot's half is also written as its own layer, so that each half can have its own grade.
+
+```
+resolve-bake melt first.mov melt.mov --start 200 --frames 16 --into second.mov --into-start 30
+```
+
+**Light streaks.** `--region` limits it to part of the picture, here the lower half.
+
+```
+resolve-bake streaks road.mov streaks.mov --start 50 --frames 60 --region 0,0.5,1,1
+```
+
+**Find the focus.** Handy before a melt, because a clip may start blurred by itself.
+
+```
+resolve-bake focus shot.mov --region 0.3,0.2,0.7,0.8
+```
+
+**Compare two renders.** Lists the frames that changed, got softer, noisier or shakier, or that suddenly jump in brightness.
+
+```
+resolve-bake compare before.mp4 after.mp4 --sheet compare.jpg
+```
+
+**Find layers that no longer fit.** Every layer gets a small `.bake.json` file next to it that says what it was matched to. After changing the edit, export it with the baked tracks switched off and run:
+
+```
+resolve-bake stale render.mp4 layers/
+```
+
+It only knows about layers made with `--timeline-start`. Glow layers always need a rebuild when something under them changes.
+
+**Make the upload copies.** One at full size and one under a size limit, both straight from the master, with SSIM (1 = identical) for the whole video and for the worst frame.
+
+```
+resolve-bake export master.mov out --limit-mb 30
+```
+
+Each tool has `--help`. Nothing ever replaces an existing file.
+
+## Things we learned the hard way
+
+- `ffmpeg -ss` to just before a frame, piped as raw video, repeats the first frame unless you add `-fps_mode passthrough`. Everything after it is one frame late.
+- With raw input, ffmpeg 8 ignores `-color_primaries` and friends and writes an untagged file. Set the tags in the filter chain with `setparams`.
+- Test timing on something that moves. A still background hides mistakes.
+- Blur and average in linear light. Done on log or display values, lights turn grey and don't open up.
+- A light on a face must stop just inside the outline. A few pixels of spill read as a halo.
+- Leave a bit of grain in after noise reduction, or skies show bands once they are compressed.
+
+## Limits
+
+- The Resolve side is manual: these tools read and write files and never connect to Resolve.
+- Layers are tagged Rec.709 and keep the clip's own values, log included. HDR and wide-gamut timelines are untested.
+- `glow` and the default melt curve expect normal graded (gamma 2.4) pictures. Other log formats need a new entry in `curves.py`.
+- `fit` and `timing` need detail to hold on to, and a shot that is mostly visible in the render. `timing` says so when there is too little movement to be sure.
+- `person` struggles with dark clothes against a dark background. Look at the outlines before you use them. It follows one person.
+- `denoise` leaves moving people mostly alone. It also can't line up neighbours if a big foreground object fills the frame.
+- It isn't fast: some tools take a few seconds per 4K frame.
+
+## Tests
+
+```
+pip install pytest
+pytest
+```
+
+The tests draw their own footage, so there is nothing to download. They take about a minute and a half.
+
+## Licence
+
+MIT

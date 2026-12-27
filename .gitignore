@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+*.mov
+*.mp4
+*.mkv
+*.wav
+*.bake.json
+.DS_Store
