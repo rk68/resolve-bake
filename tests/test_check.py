@@ -15,19 +15,60 @@ def test_order_goes_back_and_forth_at_normal_speed():
         rewind.order(10, turns=[12])
 
 
-def test_cuts_are_found_and_whips_are_not():
-    change = np.full(60, 1.5)
-    change[[20, 41]] = 30
-    assert check.cuts(change) == [20, 41]
-    change[25:36] = 25  # a fast camera move changes every frame
-    assert check.cuts(change) == [20, 41]
+def city(seed, w=400, h=180):
+    """A dark night picture, wider than the frame, with lights of different sizes."""
+    r = np.random.default_rng(seed)
+    x = np.full((h, w), 6, "u1")
+    for _ in range(70):
+        a, b = r.integers(0, [w - 10, h - 10])
+        x[b:b + r.integers(3, 24), a:a + r.integers(3, 24)] = r.integers(30, 120)
+    return x
+
+
+def look(frames):
+    """What `steps` measures, without a video file."""
+    f = [x.astype("f4") for x in frames]
+    change = [0.] + [float(np.abs((d := y - x) - d.mean()).mean()) for x, y in zip(f, f[1:])]
+    return np.array(change), [check.thumb(x) for x in frames]
+
+
+pan = lambda x, speed, n: [x[:, 10 + speed * k:250 + speed * k] for k in range(n)]
+
+
+def test_cuts_are_found_in_the_dark_and_next_to_fast_pans():
+    a, b, c = city(1), city(2), city(3)
+    frames = pan(a, 0, 20) + pan(b, 7, 12) + pan(c, 0, 20)
+    assert check.cuts(*look(frames)) == [20, 32]
+    dim = [(x * .25).astype("u1") for x in frames]
+    assert check.cuts(*look(dim)) == [20, 32]
+
+
+def test_flashes_jolts_and_pans_are_not_cuts():
+    a = city(1)
+    flash = [np.clip(a[:, :240] * 1. + v, 0, 255).astype("u1") for v in [0] * 10 + [250, 160, 70] + [0] * 10]
+    assert check.cuts(*look(flash)) == []
+    assert check.cuts(*look(pan(a, 0, 10) + pan(a[:, 14:], 0, 10))) == []  # the camera is knocked once
+    assert check.cuts(*look(pan(a, 0, 8) + pan(a, 12, 12) + pan(a[:, 132:], 0, 8))) == []
 
 
 def test_plan_finds_late_and_missing_cuts():
-    change = np.full(60, 1.)
-    change[[20, 41]] = 12
-    assert check.against([0, 20, 41], change) == []
-    assert check.against([19, 41, 55], change) == [(19, 20), (55, None)]
+    change, thumbs = look(pan(city(1), 0, 20) + pan(city(2), 0, 21) + pan(city(3), 0, 19))
+    found = check.cuts(change, thumbs)
+    assert found == [20, 41]
+    assert check.against([0, 20, 41], change, found) == []
+    assert check.against([19, 41, 55], change, found) == [(19, 20), (55, None)]
+    assert check.against([20], change, []) == []  # too alike to be found alone, but there
+
+
+def test_still_only_treats_a_real_loop_as_a_loop():
+    a = city(4)
+    assert still.alive(pan(a, 0, 40)) == 0
+    assert still.alive([a[:, 10 + k:250 + k] for k in rewind.order(48, 6)]) > 20  # the same picture after exactly 12 frames
+    sway = [a[:, 60 + s:300 + s] for s in np.round(5 * np.sin(np.arange(60) * 2 * np.pi / 26)).astype(int)]
+    lit = np.maximum.reduce([still.cv2.GaussianBlur(x, (0, 0), 1.2) for x in sway]) > 20
+    soft = [still.cv2.GaussianBlur(x, (0, 0), 1.2).astype(int) for x in sway]
+    plain = np.mean([(np.abs(soft[k] - soft[k - 12]) > 8)[lit].mean() for k in range(12, 60)]) * 100
+    assert abs(still.alive(sway) - plain) < .1  # an ordinary shot is judged over half a second and nothing else
 
 
 def clicks(times, seconds=6, rate=check.RATE):

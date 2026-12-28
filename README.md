@@ -186,7 +186,7 @@ ln -s "$PWD/skills/check-video" ~/.claude/skills/check-video
 - `fit` and `timing` need detail to hold on to, and a shot that is mostly visible in the render. `timing` says so when there is too little movement to be sure.
 - `person` struggles with dark clothes against a dark background. Look at the outlines before you use them. It follows one person.
 - `denoise` leaves moving people mostly alone. It also can't line up neighbours if a big foreground object fills the frame.
-- `check` finds cuts by the change in the picture. Very dark shots that follow each other can be missed, so give it your own list with `--cuts`. Small, strongly compressed videos of a still scene can show up as repeated frames.
+- `check` and `still` find cuts by themselves, in dark footage too, but can miss a cut between two very similar shots, inside a blur transition, or to a picture shown for less than six frames. Give them your own list with `--cuts` if you have one. Small, strongly compressed videos of a still scene can show up as repeated frames.
 - `still` counts fades and flashes as movement, and its 12 % comes from one set of night videos. Treat it as a hint.
 - `guard` only knows about jobs that were started with it.
 - It isn't fast: some tools take a few seconds per 4K frame.

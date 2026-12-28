@@ -1,4 +1,5 @@
 """Cuts, beat, black and repeated frames, and sound of a finished video. Also good for measuring a video you want to learn from."""
+import cv2
 import numpy as np
 
 from .compare import _spans
@@ -14,43 +15,67 @@ def sound(path, rate=RATE):
 
 
 def steps(path):
-    """Per frame: how much the picture differs from the one before (without plain brightness changes), its brightest point, and whether it is a repeat."""
+    """Per frame: how much the picture differs from the one before (without plain brightness changes), its brightest point, whether it
+    is a repeat, and a thumbnail."""
     i, last = probe(path), None
-    change, top, same = [], [], []
+    change, top, same, thumbs = [], [], [], []
     for x in read(path, size=(240, max(2, round(240 * i.height / i.width))), gray=True):
+        thumbs.append(thumb(x))
         x = x.astype("f4")
         d = np.zeros(1) if last is None else x - last
         change.append(float(np.abs(d - d.mean()).mean()))
         same.append(last is not None and float(np.abs(d).mean()) < .02)
         top.append(float(x.max()))
         last = x
-    return np.array(change), np.array(top), np.array(same)
+    return np.array(change), np.array(top), np.array(same), thumbs
 
 
-def cuts(change, least=8., near=8):
-    """Frames where a new shot starts: the picture changes far more than in the frames around it."""
+def thumb(gray):
+    h, w = gray.shape
+    return cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.5), (120, max(20, round(120 * h / w))), interpolation=cv2.INTER_AREA)
+
+
+def alike(a, b):
+    """1 = the same picture, about 0 = another one. Allows for a shift, so a fast camera move stays alike, and ignores brightness."""
+    h, w = b.shape
+    middle = b[int(h * .2):int(h * .8), int(w * .2):int(w * .8)]
+    if middle.std() < 1.5:  # nothing in it, such as black
+        return 1. if a.std() < 1.5 else -1.
+    return float(cv2.matchTemplate(a, middle, cv2.TM_CCOEFF_NORMED).max())
+
+
+def spike(change, k):
+    """How many times bigger the change at frame k is than in the two frames on either side."""
+    return float(change[k] / max(*change[max(1, k - 2):k], *change[k + 1:k + 3], .01))
+
+
+def cuts(change, thumbs):
+    """Frames where a new shot starts: a change for one frame only, however dark or lively the shot, to a picture that isn't alike.
+
+    Both are needed. A fast pan changes every frame, a jolt or a lamp changes one frame but not the picture. A flash is told apart
+    because the old picture comes back, so another picture shown for less than six frames is not counted either.
+    """
     out = []
     for k in range(1, len(change)):
-        around = change[max(1, k - near):k + near + 1]
-        if change[k] > least and change[k] > 2.2 * np.median(around) and change[k] == change[max(1, k - 2):k + 3].max():
+        s = spike(change, k)
+        if change[k] < 1.5 or s < 1.35:
+            continue
+        limit = .95 if s > 3 else .75
+        if alike(thumbs[k - 1], thumbs[k]) < limit and all(alike(a, b) < limit for a in thumbs[max(0, k - 6):k] for b in thumbs[k:k + 6]):
             out.append(k)
     return out
 
 
-def against(plan, change, near=3):
-    """Planned cuts that are not there: [(planned frame, frame of the strongest change nearby, or None)]. Finds weaker cuts than `cuts`."""
-    stands_out = lambda k: change[k] >= 2 * max(np.median(change[max(1, k - 8):k + 9]), .5)
+def against(plan, change, found, near=3):
+    """Planned cuts that are not there: [(planned frame, frame of a cut nearby, or None)]. found: the result of `cuts`.
+
+    A cut between two similar shots is not in there, so a clear one-frame change on the planned frame is enough.
+    """
     out = []
     for c in plan:
-        if c == 0:
-            continue  # the video starts there
-        a = max(1, c - near)
-        part = change[a:c + near + 1]
-        k = a + int(part.argmax()) if len(part) else None
-        if k is None or not stands_out(k):
-            out.append((c, None))
-        elif k != c:
-            out.append((c, k))
+        if c == 0 or c in found or 0 < c < len(change) and change[c] >= 1.5 and spike(change, c) > 2:
+            continue
+        out.append((c, min((k for k in found if abs(k - c) <= near), key=lambda k: abs(k - c), default=None)))
     return out
 
 
@@ -87,14 +112,14 @@ def offset(x, song, rate):
 def check(path, plan=None, song=None, song_start=0.):
     """plan: frames where a new shot should start. song: the music file; song_start: the second of it that the video begins with."""
     i = probe(path)
-    change, top, same = steps(path)
-    found = cuts(change)
+    change, top, same, thumbs = steps(path)
+    found = cuts(change, thumbs)
     dark = top < 24
     r = dict(frames=len(change), fps=round(float(i.fps), 3), cuts=found, black=_spans(dark), repeated=_spans(same & ~dark), problems=[])
     if r["repeated"]:
         r["problems"].append("repeated frames")
     if plan is not None:
-        r["off_plan"] = against(plan, change)
+        r["off_plan"] = against(plan, change, found)
         if r["off_plan"]:
             r["problems"].append("cuts that are not on the planned frame")
     if i.has_audio:

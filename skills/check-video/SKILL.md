@@ -16,7 +16,7 @@ resolve-bake compare before.mp4 video.mp4 --sheet compare.jpg
 ```
 
 - **`check`**: cuts on the planned frames, black and repeated frames, distance from each cut to the nearest hit, and how late the sound is. Over half a frame is worth fixing. Black at the end or in a planned gap is fine.
-- **`still`**: how much of the lit picture changes inside each shot. In our tests shots people took for photos scored 1 to 9 %, normal ones 17 % and up. Under 12 %, change the shot: other part of the clip, a natural or slow camera move, or another clip. A light effect alone raises the number without curing it.
+- **`still`**: how much of the lit picture changes inside each shot. In our tests shots people took for photos scored 1 to 9 %, normal ones 16 % and up. Under 12 %, change the shot: other part of the clip, a natural or slow camera move, or another clip. A light effect alone raises the number without curing it.
 - **`compare`**: for a new version of an old edit. It shows whether anything changed that shouldn't have, and lists shots that got shakier.
 
 A locked-off camera on a scene where nothing moves is the usual cause of a "photo". There, take out the bumps and keep the drift.
