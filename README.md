@@ -148,6 +148,23 @@ resolve-bake export master.mov out --limit-mb 30
 
 Each tool has `--help`. Nothing ever replaces an existing file.
 
+## Review board
+
+A dashboard for looking through many versions of many videos, for when a folder full of "final 3b" gets out of hand. It runs in your browser and only on your own computer. Python's standard library is enough; with ffmpeg it also makes preview pictures.
+
+```
+cp -r tools/review-board/example my-board     # then edit the files in it
+python tools/review-board/board.py my-board/config.json
+```
+
+- **Overview:** to do, in progress, ready for review, reviewed. A click on a card plays the video, next to a star and a box for your note. Arrow keys go to the next one waiting, space plays and stops.
+- **Ready for review** means: finished, the newest of its line (`A3` replaces `A` and `A2`), and no star, no note and not marked as seen.
+- **Previews** are files called `r1 A2 - Some name.mp4` (reel, version, name) in the folder set in `config.json`. `pattern` changes that.
+- **`checklist.md`** has a `## Reel 1: ...` heading per video and lines that start with `DONE`, `NOW`, `NEXT` or `TO DO`. The board only reads it, so you or a script can edit it at any time.
+- **`progress.json`** holds an estimate in minutes per job, and its real start and end. The time it shows is corrected by how long the last five jobs really took. If a job runs far over, or nothing has moved for 90 minutes, it shows no time instead of a wrong one.
+- Your stars and notes are in `board-data/picks.json`. Back that file up, nothing else holds them.
+- Optional settings: `full_quality` (a folder with final exports), `drive_db` (Google Drive's local database, only read, to show which files are really uploaded) and `poster_command` (put `["resolve-bake", "guard", "--"]` in front of ffmpeg).
+
 ## Claude skills
 
 `skills/` has instructions for [Claude Code](https://code.claude.com/docs/en/skills), written from real edits: the steps, the numbers that worked and the mistakes to avoid. They are plain text, so they are also readable without Claude.
@@ -198,9 +215,10 @@ pip install pytest
 pytest
 ```
 
-The tests draw their own footage, so there is nothing to download. The guard tests and part of the check tests need no video at all:
+The tests draw their own footage, so there is nothing to download. The review board and guard tests, and part of the check tests, need no video at all:
 
 ```
+pytest --noconftest tests/test_review_board.py
 pytest --noconftest tests/test_guard.py tests/test_check.py -k "not video"
 ```
 

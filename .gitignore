@@ -8,4 +8,5 @@ dist/
 *.mkv
 *.wav
 *.bake.json
+board-data/
 .DS_Store

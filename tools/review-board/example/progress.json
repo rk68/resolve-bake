@@ -1,0 +1,13 @@
+{
+  "about": "One entry per video or step. est = expected minutes, n = how many videos it makes, start and end = local clock times. Running: only a start. Open: neither.",
+  "items": [
+    {"id": "reel 1 A", "n": 1, "est": 40, "start": "2030-05-03T12:00", "end": "2030-05-03T12:35"},
+    {"id": "reel 1 A2", "n": 1, "est": 30, "start": "2030-05-03T12:40", "end": "2030-05-03T13:15"},
+    {"id": "reel 2 A", "n": 1, "est": 45, "start": "2030-05-03T13:20", "end": "2030-05-03T14:05"},
+    {"id": "reel 1 A3", "n": 1, "est": 30, "start": "2030-05-03T14:10"},
+    {"id": "reel 2 A2", "n": 1, "est": 20},
+    {"id": "reel 1 B", "n": 1, "est": 40},
+    {"id": "reel 2 B", "n": 1, "est": 40},
+    {"id": "look at everything on a phone", "n": 0, "est": 20}
+  ]
+}

@@ -1,0 +1,508 @@
+"""A small dashboard for reviewing many versions of many videos, on this computer only.
+
+    python board.py config.json
+
+It reads a folder of previews, a checklist and a progress file, and writes nothing but its own data folder:
+picks.json (stars, notes, what you have seen) and the poster pictures. Standard library only; ffmpeg makes the posters.
+"""
+import datetime
+import hashlib
+import http.server
+import json
+import math
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULTS = {
+    "title": "Review board",
+    "port": 8790,
+    "previews": "previews",
+    "checklist": "checklist.md",
+    "progress": "progress.json",
+    "data": "board-data",
+    # what a preview is called; needs the groups reel, version and name
+    "pattern": r"r(?P<reel>\d+) (?P<version>[A-Z]\d*[a-z]?) - (?P<name>.+)\.mp4$",
+    "ticks": [["posted", "Posted"]],  # check boxes in the list of favourites
+    "full_quality": None,  # folder with exports called "<preview name> - full quality.mp4"
+    "drive_db": None,  # Google Drive for desktop: its metadata_sqlite_db, only ever read
+    "poster_command": [],  # put in front of ffmpeg, e.g. ["resolve-bake", "guard", "--"]
+}
+FULL = " - full quality.mp4"
+CSP = ("default-src 'none'; img-src 'self' data:; media-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; "
+       "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def read_config(path):
+    """Paths in the file are relative to the file."""
+    path = Path(path).resolve()
+    given = json.loads(path.read_text())
+    unknown = set(given) - set(DEFAULTS)
+    if unknown:
+        raise ValueError("unknown settings: " + ", ".join(sorted(unknown)))
+    c = {**DEFAULTS, **given}
+    for k in ("previews", "checklist", "progress", "data", "full_quality", "drive_db"):
+        if c[k]:
+            c[k] = path.parent / Path(c[k]).expanduser()
+    return c
+
+
+# ---------- picks: stars and notes ----------
+
+class Picks:
+    """One JSON file, preview name -> {star, note, seen, ...}. Entries are only added to, never dropped or reordered."""
+
+    def __init__(self, path, ticks=()):
+        self.path, self.lock = Path(path), threading.Lock()
+        self.flags = {"star", "seen", *ticks}
+
+    def read(self):
+        """A missing file means no picks yet. A damaged one raises, so that it is never replaced by an empty one."""
+        try:
+            text = self.path.read_text()
+        except FileNotFoundError:
+            return {}
+        picks = json.loads(text)
+        if not isinstance(picks, dict):
+            raise ValueError("not a picks file")
+        return picks
+
+    def change(self, name, new, now=None):
+        now = time.time() if now is None else now
+        change = {k: bool(v) for k, v in new.items() if k in self.flags}
+        if "note" in new:
+            change["note"] = str(new["note"])[:10000]
+        with self.lock:
+            picks = self.read()
+            entry = picks.setdefault(name, {"star": False, "note": ""})
+            entry.update(change)
+            if "seen" in change:
+                entry["seen_at"] = now
+            if set(change) - {"seen"}:
+                entry["time"] = now
+            part = self.path.with_name(self.path.name + ".new")
+            with open(part, "w") as f:
+                json.dump(picks, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(part, self.path)
+        return entry
+
+
+# ---------- checklist ----------
+
+def read_checklist(text):
+    """Sections (## ...) with lines "- STATE: text", "- [ ] text" or "- text". Indented lines belong to the one above."""
+    sections, cur, group = [], None, ""
+    updated = re.search(r"^Updated ([^.\n]+)", text, re.M)
+    for raw in text.splitlines():
+        if raw.startswith("## "):
+            cur, group = {"title": raw[3:].strip(), "lines": [], "feedback": ""}, ""
+            sections.append(cur)
+        elif cur is None or not raw.strip():
+            continue
+        elif re.match(r"\*\*.+\*\*$", raw):
+            group = raw.strip("* ")
+        elif raw.startswith("Feedback:"):
+            cur["feedback"] = raw[9:].strip()
+        elif re.match(r"\s+- ", raw) and cur["lines"]:
+            cur["lines"][-1]["sub"].append(raw.strip()[2:])
+        elif raw.startswith("- "):
+            t, state, extra = raw[2:], "", ""
+            if m := re.match(r"(DONE|NOW|NEXT|TO DO|Maybe)(?:, ([^:]+))?: (.*)", t):
+                state, extra, t = m[1], m[2] or "", m[3]
+            elif m := re.match(r"\[( |x)\] (.*)", t):
+                state, t = "DONE" if m[1] == "x" else "TO DO", m[2]
+            cur["lines"].append({"state": state, "extra": extra, "text": t, "group": group, "sub": []})
+    return {"updated": updated[1] if updated else "", "sections": sections}
+
+
+def reel_of(section):
+    m = re.match(r"Reel (\d+)", section["title"])
+    return int(m[1]) if m else None
+
+
+def codes(text):
+    """The versions a line starts with, and the rest: 'A2b and C3 (new end)' -> ['A2b', 'C3'], 'new end'."""
+    c = r"[A-Z](?:\d+[a-z]?)?"
+    m = re.match(rf'({c}(?:(?:, | and | & ){c})*)(?=$|[.:,]|\s*\(|\s+")', text)
+    if not m:
+        return [], text.strip()
+    rest = text[m.end():].strip(" .:,")
+    if q := re.match(r'"([^"]+)"|\(([^()]*)\)$', rest):
+        rest = (q[1] or q[2] or "").strip()
+    return re.findall(c, m[1]), rest
+
+
+def changes(checklist):
+    """(reel, version) -> what its DONE line says about it."""
+    out = {}
+    for s in checklist["sections"]:
+        for line in s["lines"] if reel_of(s) else []:
+            if line["state"] == "DONE":
+                note = re.search(r"\((.*)\)", line["text"])
+                for c in codes(line["text"])[0]:
+                    out[reel_of(s), c] = ([note[1]] if note else []) + line["sub"]
+    return out
+
+
+# ---------- the four columns ----------
+
+def version_lines(videos):
+    """Which previews replace each other, oldest first: A, A2, A3 and also B2, B2b, B2c.
+
+    If work on B2 went on after B3 was there (B2b is younger than B3), B2 and B3 are two lines."""
+    letters, out = {}, []
+    for v in videos:
+        letter, number, suffix = re.match(r"([A-Z])(\d*)([a-z]?)$", v["v"]).groups()
+        letters.setdefault((v["reel"], letter), {}).setdefault(int(number or 1), []).append((suffix, v["t"], v))
+    for numbers in letters.values():
+        line, order = [], sorted(numbers)
+        for n, following in zip(order, order[1:] + [None]):
+            line += [x[2] for x in sorted(numbers[n], key=lambda x: x[:2])]
+            if following is None or max(x[1] for x in numbers[n]) > min(x[1] for x in numbers[following]):
+                out.append(line)
+                line = []
+    return out
+
+
+def columns(videos, checklist, now):
+    """Ready for review = finished, newest of its line, and no star, no note and not marked as seen."""
+    todo, doing, making = [], [], set()
+    for s in checklist["sections"]:
+        reel = reel_of(s)
+        for line in s["lines"]:
+            if line["state"] not in ("NOW", "NEXT", "TO DO"):
+                continue
+            versions, rest = codes(line["text"])
+            card = {"reel": reel, "v": " ".join(versions), "name": rest or (line["sub"] or [""])[0],
+                    "next": line["state"] == "NEXT", "full": "\n".join([line["text"], *line["sub"]])}
+            if line["state"] == "NOW":
+                doing.append(card)
+                making |= {(reel, v) for v in versions}
+            else:
+                todo.append(card)
+    todo.sort(key=lambda c: not c["next"])
+    ready, reviewed, replaced = [], [], {}
+    # a file that is still on the list as NOW, or was written to seconds ago, isn't finished
+    finished = [v for v in videos if (v["reel"], v["v"]) not in making and now - v["t"] > 20]
+    for line in version_lines(finished):
+        for v in line:
+            p, newest = v["pick"], v is line[-1]
+            note, star = bool((p.get("note") or "").strip()), bool(p.get("star"))
+            if not newest:
+                replaced[v["file"]] = line[-1]["v"]
+            if star or newest and (note or p.get("seen")):
+                reviewed.append(((p.get("time") if note or star else p.get("seen_at")) or 0, v["file"]))
+            elif newest:
+                ready.append((v["t"], v["file"]))
+    return {"todo": todo, "progress": doing, "ready": [f for _, f in sorted(ready, reverse=True)],
+            "reviewed": [f for _, f in sorted(reviewed, reverse=True)], "replaced": replaced}
+
+
+# ---------- progress and the time it will be done ----------
+
+def clock(text):
+    return datetime.datetime.fromisoformat(text).timestamp()
+
+
+def progress(items, now):
+    """Share of the estimated minutes that is done, and when the rest will be: [from, to], or None if that would be a guess.
+
+    None when an entry is broken, the running item took over twice its estimate, or nothing started or ended for 90 minutes."""
+    done, running, waiting, ok = [], [], [], True
+    total = finished = videos = videos_done = 0
+    for i in items:
+        try:
+            est, n = float(i["est"]), int(i.get("n", 1))
+        except (KeyError, TypeError, ValueError):
+            ok = False
+            continue
+        if not 0 < est < 1e5 or n < 0:
+            ok = False
+            continue
+        total += est
+        videos += n
+        try:
+            start = clock(i["start"]) if i.get("start") else None
+            end = clock(i["end"]) if i.get("end") else None
+        except (TypeError, ValueError):
+            ok = False  # counts as open work, so the bar can't look full
+            continue
+        if end is not None:
+            finished += est
+            videos_done += n
+            if start is None or end < start or end > now + 90:
+                ok = False
+            else:
+                done.append((end, start, est))
+        elif start is not None:
+            running.append((start, est))
+            ok = ok and start <= now + 90
+        else:
+            waiting.append(est)
+    if not total:
+        return None
+    share = finished / total
+    out = {"share": share if ok else min(share, .99), "done": videos_done, "total": videos, "finished": ok and not running and not waiting, "eta": None}
+    if not ok or out["finished"]:
+        return out
+    pace, last = 1, sorted(done)[-5:]
+    if len(last) > 1:  # real time of the last five against their estimates; when two ran at once, that time counts once
+        real = until = 0
+        for start, end in sorted((s, e) for e, s, _ in last):
+            real += max(0, end - max(start, until))
+            until = max(until, end)
+        pace = min(3, max(.4, real / 60 / sum(est for *_, est in last)))
+    moved = max([e for e, *_ in done] + [s for s, _ in running], default=0)
+    if now - moved > 90 * 60 or any((now - s) / 60 > max(2 * est * max(pace, 1), est + 15) for s, est in running):
+        return out
+    rest = sum(max(5, est * pace - (now - s) / 60) for s, est in running) + pace * sum(waiting)
+    zone, half = time.localtime(now).tm_gmtoff or 0, 1800
+    early = math.floor((now + rest * 60 * .9 + zone) / half) * half - zone
+    late = math.ceil((now + rest * 60 * 1.15 + zone) / half) * half - zone
+    out["eta"] = [early, max(late, early + half)]
+    return out
+
+
+# ---------- files, posters, Drive ----------
+
+class Board:
+    def __init__(self, config):
+        self.c = config
+        self.posters = config["data"] / "posters"
+        self.posters.mkdir(parents=True, exist_ok=True)
+        self.picks = Picks(config["data"] / "picks.json", [k for k, _ in config["ticks"]])
+        self.sums_file = config["data"] / "md5.json"
+        try:
+            self.sums = json.loads(self.sums_file.read_text())
+        except (OSError, ValueError):
+            self.sums = {}
+        self.drive = {"ok": False, "at": None, "previews": {}, "full": {}}
+
+    def files(self):
+        out = {}
+        try:
+            names = os.listdir(self.c["previews"])
+        except OSError:
+            return out
+        for name in names:
+            m = re.search(self.c["pattern"], name)
+            if not m or name.startswith(".") or not re.fullmatch(r"[A-Z]\d*[a-z]?", m["version"]):
+                continue
+            try:
+                s = os.stat(self.c["previews"] / name)
+            except OSError:
+                continue
+            key = hashlib.sha1(f"{name}|{s.st_size}|{int(s.st_mtime)}".encode()).hexdigest()[:12]
+            out[key] = {"id": key, "file": name, "reel": int(m["reel"]), "v": m["version"], "name": m["name"], "size": s.st_size, "t": s.st_mtime}
+        return out
+
+    def full(self):
+        """Preview name -> its full-quality export."""
+        folder = self.c["full_quality"]
+        try:
+            return {f[:-len(FULL)] + ".mp4": folder / f for f in os.listdir(folder) if f.endswith(FULL) and not f.startswith(".")} if folder else {}
+        except OSError:
+            return {}
+
+    def md5(self, path):
+        s = os.stat(path)
+        key = f"{path.name}|{s.st_size}|{int(s.st_mtime)}"
+        if key not in self.sums:
+            h = hashlib.md5()
+            with open(path, "rb") as f:
+                while block := f.read(1 << 20):
+                    h.update(block)
+            self.sums[key] = h.hexdigest()
+            self.sums_file.write_text(json.dumps(self.sums))
+        return self.sums[key]
+
+    def check_drive(self):
+        """A file counts as backed up only if Drive's own records hold the same name, size and checksum."""
+        db = sqlite3.connect("file:" + urllib.parse.quote(str(self.c["drive_db"])) + "?mode=ro", uri=True, timeout=5)
+        db.text_factory = bytes
+        known = {}
+        try:
+            for title, size, proto in db.execute("select local_title, file_size, proto from items where id not like 'local-%' and trashed=0 "
+                                                 "and is_tombstone=0 and file_size>0 and local_title like '%.mp4'"):
+                known.setdefault((title or b"").decode("utf8", "replace"), []).append((size, bytes(proto or b"")))
+        finally:
+            db.close()
+
+        def there(path):
+            size = os.path.getsize(path)
+            return any(z == size and self.md5(path).encode() in proto for z, proto in known.get(path.name, []))
+        self.drive = {"previews": {f["file"]: there(self.c["previews"] / f["file"]) for f in self.files().values()},
+                      "full": {name: there(path) for name, path in self.full().items()}, "ok": True, "at": time.time()}
+
+    def make_poster(self, key, name):
+        """Three moments, keep the one with the most in it, so that a dark moment never becomes the picture."""
+        made = []
+        for i, at in enumerate(("1", "4", "8")):
+            tmp = self.posters / f"{key}.{i}.tmp.jpg"
+            subprocess.run([*self.c["poster_command"], "ffmpeg", "-v", "error", "-y", "-threads", "1", "-ss", at, "-i", str(self.c["previews"] / name),
+                            "-frames:v", "1", "-threads", "1", "-vf", "scale=560:-2", str(tmp)], timeout=900, capture_output=True, stdin=subprocess.DEVNULL)
+            if tmp.exists():
+                made.append(tmp)
+        made.sort(key=os.path.getsize)
+        if made:
+            os.replace(made.pop(), self.posters / f"{key}.jpg")
+        for tmp in made:
+            tmp.unlink()
+
+    def background(self):
+        tried = set()
+        while True:
+            if self.c["drive_db"]:
+                try:
+                    self.check_drive()
+                except Exception as e:
+                    self.drive["ok"] = False
+                    print("Drive check failed:", e, flush=True)
+            for key, f in self.files().items():
+                if key not in tried and shutil.which("ffmpeg") and time.time() - f["t"] > 20 and not (self.posters / f"{key}.jpg").exists():
+                    tried.add(key)
+                    try:
+                        self.make_poster(key, f["file"])
+                    except Exception as e:
+                        print("no poster for", f["file"], e, flush=True)
+            time.sleep(60)
+
+    def data(self):
+        now, bad = time.time(), False
+        try:
+            picks = self.picks.read()
+        except (OSError, ValueError):
+            picks, bad = {}, True
+        try:
+            checklist = read_checklist(self.c["checklist"].read_text())
+        except OSError:
+            checklist = {"updated": "", "sections": []}
+        try:
+            plan = progress(json.loads(self.c["progress"].read_text())["items"], now)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            plan = None
+        said, full, d = changes(checklist), self.full(), self.drive
+        videos = [{**f, "full": f["file"] in full, "fulldrive": d["full"].get(f["file"], False) if d["ok"] else None,
+                   "drive": d["previews"].get(f["file"]) if d["ok"] else None, "poster": (self.posters / f"{k}.jpg").exists(),
+                   "pick": picks.get(f["file"], {}), "changes": said.get((f["reel"], f["v"]), [])} for k, f in self.files().items()]
+        videos.sort(key=lambda v: (v["reel"], v["v"]))
+        app = {"title": self.c["title"], "drive": bool(self.c["drive_db"]), "missing": "The folder with the previews can't be found.",
+               "ticks": self.c["ticks"], "figures": [], "tables": []}
+        return {"app": app, "videos": videos, "checklist": checklist, "board": columns(videos, checklist, now), "plan": plan, "picks_bad": bad,
+                "drive_at": d["at"], "drive_ok": d["ok"], "found": os.path.isdir(self.c["previews"]), "now": now}
+
+
+# ---------- the server: this computer only ----------
+
+def handler(board, port):
+    hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def answer(self, body, kind="text/plain", code=200):
+            self.send_response(code)
+            for k, v in {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                         "X-Content-Type-Options": "nosniff", "Content-Security-Policy": CSP}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.headers.get("Host", "") not in hosts:  # another website that points its name at this computer
+                return self.answer(b"no", code=403)
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/":
+                return self.answer((HERE / "page.html").read_bytes(), "text/html; charset=utf-8")
+            if path == "/data":
+                return self.answer(json.dumps(board.data()).encode(), "application/json")
+            if m := re.fullmatch(r"/poster/([0-9a-f]{12})", path):
+                try:
+                    return self.answer((board.posters / f"{m[1]}.jpg").read_bytes(), "image/jpeg")
+                except OSError:
+                    pass
+            m = re.fullmatch(r"/video/([0-9a-f]{12})", path)
+            f = board.files().get(m[1]) if m else None
+            return self.video(f) if f else self.answer(b"not found", code=404)
+
+        def video(self, f):
+            size = f["size"]
+            first, last = 0, size - 1
+            r = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            r = r if r and (r[1] or r[2]) else None
+            if r:
+                first, last = (int(r[1]), min(int(r[2] or size - 1), size - 1)) if r[1] else (max(0, size - int(r[2])), size - 1)
+            if first > last:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            self.send_response(206 if r else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(last - first + 1))
+            if r:
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            self.end_headers()
+            try:
+                with open(board.c["previews"] / f["file"], "rb") as h:
+                    h.seek(first)
+                    left = last - first + 1
+                    while left > 0 and (block := h.read(min(left, 1 << 18))):
+                        self.wfile.write(block)
+                        left -= len(block)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if (self.headers.get("Host", "") not in hosts or self.headers.get("Origin", "") not in ["http://" + h for h in hosts]
+                    or not 0 <= n <= 60000 or self.path != "/pick"):
+                self.close_connection = True
+                return self.answer(b"no", code=403)
+            try:
+                new = json.loads(self.rfile.read(n))
+                name = board.files()[new["id"]]["file"]
+            except (ValueError, KeyError, TypeError):
+                return self.answer(b"bad", code=400)
+            try:
+                board.picks.change(name, new)
+            except (OSError, ValueError):
+                return self.answer(b"the picks file can't be read or written", code=500)
+            return self.answer(b"{}", "application/json")
+
+    return Handler
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+        sys.exit("usage: python board.py config.json")
+    try:
+        config = read_config(sys.argv[1])
+    except (OSError, ValueError) as e:
+        sys.exit(f"can't use {sys.argv[1]}: {e}")
+    board = Board(config)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", config["port"]), handler(board, config["port"]))
+    threading.Thread(target=board.background, daemon=True).start()
+    print(f"open http://127.0.0.1:{config['port']}  (Ctrl-C stops it)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
