@@ -18,10 +18,14 @@ The catch is that a baked layer belongs to one cut and one zoom. Move either and
 | `denoise` | averages lined-up neighbour frames |
 | `melt` | blurs one clip into another, or into black |
 | `streaks` | slow-shutter look for moving traffic, the rest stays sharp |
+| `rewind` | a shot that stutters forward and backward, on the beat if you like |
 | `fit` | measures the zoom and position a clip has in your timeline |
 | `timing` | tells you if a clip or layer is a frame or more out |
 | `focus` | finds when a clip comes into focus |
 | `compare` | what changed between two renders, and what got worse |
+| `check` | cuts, beat, black and repeated frames, and sound of a finished video |
+| `still` | which shots look like a photo because nothing moves |
+| `guard` | runs a heavy command alone and stops it before the memory runs out (macOS) |
 | `stale` | which layers must be rebuilt after you changed the edit |
 | `export` | upload copies from a master, checked against it |
 
@@ -91,6 +95,13 @@ resolve-bake melt first.mov melt.mov --start 200 --frames 16 --into second.mov -
 resolve-bake streaks road.mov streaks.mov --start 50 --frames 60 --region 0,0.5,1,1
 ```
 
+**Rewind stutter.** Six frames forward, six back, over a slow zoom-out. With `--turns` it flips on the frames you give, counted from the start of the layer, so you can put it on the beat. It replaces the shot.
+
+```
+resolve-bake rewind shot.mov stutter.mov --start 100 --frames 50 --every 6 --zoom-out 0.0024
+resolve-bake rewind shot.mov stutter.mov --start 100 --frames 72 --turns 20,26,31,37
+```
+
 **Find the focus.** Handy before a melt, because a clip may start blurred by itself.
 
 ```
@@ -103,7 +114,25 @@ resolve-bake focus shot.mov --region 0.3,0.2,0.7,0.8
 resolve-bake compare before.mp4 after.mp4 --sheet compare.jpg
 ```
 
-**Find layers that no longer fit.** Every layer gets a small `.bake.json` file next to it that says what it was matched to. After changing the edit, export it with the baked tracks switched off and run:
+**Check a finished video.** Without `--cuts` it lists the cuts it finds and the moments the music hits, which is also a quick way to measure a video you like.
+
+```
+resolve-bake check video.mp4 --cuts 0,48,96,144 --song song.wav --song-start 30
+```
+
+**Find shots that look like a photo.** It says how much of the lit picture changes inside each shot. Under about 12 %, a real clip starts to look like a still.
+
+```
+resolve-bake still video.mp4 --cuts 0,48,96,144
+```
+
+**Keep the computer alive.** Several video jobs at once can fill the memory and freeze a Mac. This runs one at a time, waits until the computer is calm, and stops the job (exit code 75) if memory gets tight.
+
+```
+resolve-bake guard --log heavy.log -- resolve-bake denoise shot.mov clean.mov --start 120 --frames 80
+```
+
+**Find layers that no longer fit.** Every layer (except `rewind`) gets a small `.bake.json` file next to it that says what it was matched to. After changing the edit, export it with the baked tracks switched off and run:
 
 ```
 resolve-bake stale render.mp4 layers/
@@ -119,6 +148,24 @@ resolve-bake export master.mov out --limit-mb 30
 
 Each tool has `--help`. Nothing ever replaces an existing file.
 
+## Claude skills
+
+`skills/` has instructions for [Claude Code](https://code.claude.com/docs/en/skills), written from real edits: the steps, the numbers that worked and the mistakes to avoid. They are plain text, so they are also readable without Claude.
+
+| | |
+|---|---|
+| `remake-reel` | measure a reference video and rebuild its rhythm with your own clips |
+| `beat-effects` | rewind stutter, lights coming on, doubling, slow-shutter traffic, melts |
+| `one-colour-night` | night footage in a single hue |
+| `check-video` | what to check before you show a video |
+| `safe-heavy-jobs` | video work without freezing the computer |
+
+They use the tools above, so install those first. Then copy or link a skill's folder into `~/.claude/skills/`:
+
+```
+ln -s "$PWD/skills/check-video" ~/.claude/skills/check-video
+```
+
 ## Things we learned the hard way
 
 - `ffmpeg -ss` to just before a frame, piped as raw video, repeats the first frame unless you add `-fps_mode passthrough`. Everything after it is one frame late.
@@ -126,6 +173,9 @@ Each tool has `--help`. Nothing ever replaces an existing file.
 - Test timing on something that moves. A still background hides mistakes.
 - Blur and average in linear light. Done on log or display values, lights turn grey and don't open up.
 - A light on a face must stop just inside the outline. A few pixels of spill read as a halo.
+- A clip where nothing moves looks like a photo, and a perfect camera lock makes it worse. Leave some of the camera's own movement in.
+- An effect on the beat has to start on the frame that is on screen when the sound starts. Rounding to the nearest frame makes it late half the time.
+- ffmpeg reads ahead: a 6K clip piped into a slow script can queue several GB of frames. Read it a few frames at a time.
 - Leave a bit of grain in after noise reduction, or skies show bands once they are compressed.
 
 ## Limits
@@ -136,6 +186,9 @@ Each tool has `--help`. Nothing ever replaces an existing file.
 - `fit` and `timing` need detail to hold on to, and a shot that is mostly visible in the render. `timing` says so when there is too little movement to be sure.
 - `person` struggles with dark clothes against a dark background. Look at the outlines before you use them. It follows one person.
 - `denoise` leaves moving people mostly alone. It also can't line up neighbours if a big foreground object fills the frame.
+- `check` finds cuts by the change in the picture. Very dark shots that follow each other can be missed, so give it your own list with `--cuts`. Small, strongly compressed videos of a still scene can show up as repeated frames.
+- `still` counts fades and flashes as movement, and its 12 % comes from one set of night videos. Treat it as a hint.
+- `guard` only knows about jobs that were started with it.
 - It isn't fast: some tools take a few seconds per 4K frame.
 
 ## Tests
@@ -145,7 +198,11 @@ pip install pytest
 pytest
 ```
 
-The tests draw their own footage, so there is nothing to download. They take about a minute and a half.
+The tests draw their own footage, so there is nothing to download. The guard tests and part of the check tests need no video at all:
+
+```
+pytest --noconftest tests/test_guard.py tests/test_check.py -k "not video"
+```
 
 ## Licence
 
