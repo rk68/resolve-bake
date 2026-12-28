@@ -16,6 +16,13 @@ def floats(n):
     return parse
 
 
+def whole(s):
+    try:
+        return [int(x) for x in s.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError("needs whole numbers separated by commas") from None
+
+
 def pixels(s):
     w, h = s.lower().split("x")
     return int(w), int(h)
@@ -77,12 +84,31 @@ def parser():
     s.add_argument("--person", help="folder made by `person` from the same clip without a placement")
     s.add_argument("--region", type=floats(4), help="only here: x0,y0,x1,y1 as fractions of the clip")
     s.add_argument("--curve", choices=CURVES, default="rec709")
+    s = add("rewind", "a shot that stutters forward and backward", "clip", "out", span="need")
+    s.add_argument("--every", type=int, default=6, help="flip the direction every so many frames")
+    s.add_argument("--turns", type=whole, help="flip on these frames of the layer instead, e.g. 41,47,53,59")
+    s.add_argument("--zoom-out", type=float, default=0., help="how much the picture shrinks per frame, e.g. 0.0024")
+    s.add_argument("--size", type=pixels, help="layer size, e.g. 3840x2160 (default: the clip's own)")
     s = add("compare", "what changed between two renders, and what got worse", "before", "after", span=False)
     s.add_argument("--sheet", help="also save a side by side picture here (.jpg or .png)")
     s.add_argument("--at", help="frames for the picture, e.g. 12,80,200")
     s.add_argument("--no-motion", action="store_true", help="skip the slower camera shake check")
     s = add("stale", "which baked layers no longer fit the edit", "render", span=False)
     s.add_argument("notes", nargs="+", help=".bake.json files, or folders with them")
+    s = add("check", "cuts, beat, black and repeated frames, and sound of a finished video", "video", span=False)
+    s.add_argument("--cuts", type=whole, help="frames where new shots should start, to check them against the plan")
+    s.add_argument("--song", help="the music file, to check that the sound lines up with it")
+    s.add_argument("--song-start", type=float, default=0., help="second of the song that the video begins with")
+    s = add("still", "which shots look like a photo", "video", span=False)
+    s.add_argument("--cuts", type=whole, help="frames where new shots start (default: finds them)")
+    s.add_argument("--least", type=float, default=12., help="percent of the lit picture that must change")
+    s = add("guard", "run a heavy command alone, and stop it before the memory runs out (macOS)", span=False)
+    s.add_argument("--job-mb", type=float, default=3000, help="most memory the command may use")
+    s.add_argument("--swap-mb", type=float, default=3000, help="stop when the computer swaps more than this")
+    s.add_argument("--free", type=float, default=20, help="stop when less than this percent of the memory is free")
+    s.add_argument("--patience", type=float, default=900, help="seconds to wait for its turn, and again for a calm computer")
+    s.add_argument("--log", help="add a line about the job to this file")
+    s.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command to run")
     s = add("export", "upload copies from a master, checked against it", "master", "folder", span=False)
     s.add_argument("--limit-mb", type=float, default=30)
     s.add_argument("--limit-height", type=int, default=1620)
@@ -91,7 +117,7 @@ def parser():
 
 
 def work(a):
-    from . import align, compare, denoise, export, facelight, focus, glow, melt, person, stale, streaks, video
+    from . import align, check, compare, denoise, export, facelight, focus, glow, guard, melt, person, rewind, stale, still, streaks, video
     placement = lambda f: align.Placement.load(f) if f else None
     if getattr(a, "placement", None) and a.timeline_start is None:
         raise BakeError("--placement also needs --timeline-start")
@@ -146,6 +172,23 @@ def work(a):
                 bad += verdict == "rebuild"
                 print(f"{verdict:8} {f.name.removesuffix('.bake.json')}" + (f": {why}" if why else ""))
             return int(bad > 0)
+        case "rewind":
+            rewind.bake(a.clip, a.out, a.start, a.frames, a.every, a.turns, a.zoom_out, a.size)
+        case "check":
+            r = check.check(a.video, a.cuts, a.song, a.song_start)
+            for k, v in r.items():
+                print(f"{k}: {v if v or v == 0 else 'no'}")
+            return int(bool(r["problems"]))
+        case "still":
+            r = still.shots(a.video, a.cuts, a.least)
+            for first, last, share, verdict in r:
+                print(f"{first:6}-{last:<6} {'' if share is None else f'{share:.1f} %':>7}  {verdict}")
+            return int(any(v == "looks like a photo" for *_, v in r))
+        case "guard":
+            command = a.command[a.command[:1] == ["--"]:]
+            if not command:
+                raise BakeError("Give the command to run after --")
+            return guard.run(command, guard.Limits(job_mb=a.job_mb, swap_mb=a.swap_mb, free=a.free), a.patience, log=a.log)
         case "export":
             out = Path(a.folder)
             out.mkdir(parents=True, exist_ok=True)
