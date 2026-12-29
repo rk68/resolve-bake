@@ -172,14 +172,15 @@ cp -r tools/review-board/example my-board     # then edit the files in it
 python tools/review-board/board.py my-board/config.json
 ```
 
-- **Overview:** to do, in progress, ready for review, reviewed. A click on a card plays the video, next to a star and a box for your notes. Arrow keys go to the next one waiting, space plays and stops.
+- **Overview:** what is being worked on, ready for review, reviewed. A click on a card plays the video, next to a star and a box for your notes. Arrow keys go to the next one waiting, space plays and stops.
 - **Ready for review** means: finished, the newest of its line (`A3` replaces `A` and `A2`), and no star, no note and not marked as seen.
+- **Every version stays visible** on the page of its reel. You decide what to hide, one version at a time or all older ones at once, and you can bring them back. Files are never moved or deleted.
 - **Previews** are files called `r1 A2 - Some name.mp4` (reel, version, name) in the folder set in `config.json`. `pattern` changes that.
 - **`checklist.md`** has a `## Reel 1: ...` heading per video and lines that start with `DONE`, `NOW`, `NEXT` or `TO DO`. The board only reads it, so you or a script can edit it at any time.
 - **`progress.json`** holds an estimate in minutes per job, and its real start and end. The time it shows is corrected by how long the last five jobs really took. If a job runs far over, or nothing has moved for 90 minutes, it shows no time instead of a wrong one.
 - **Notes** wait until you press "Send all notes", so you can look at everything first and change your mind. `python tools/review-board/board.py my-board/config.json --wait` stops at that moment and prints what is new. Run it in the background and a script or an assistant can start on your notes without you having to say so.
 - Your stars and notes are in `board-data/picks.json`. Back that file up, nothing else holds them.
-- Optional settings: `full_quality` (a folder with final exports), `drive_db` (Google Drive's local database, only read, to show which files are really uploaded) and `poster_command` (put `["resolve-bake", "guard", "--"]` in front of ffmpeg).
+- Optional settings: `older` (a second folder with previews), `full_quality` (a folder with final exports, called like the preview plus ` - full quality`; a bar shows how many of your favourites are done), `drive_db` (Google Drive's local database, only read, to show which files are really uploaded) and `poster_command` (put `["resolve-bake", "guard", "--"]` in front of ffmpeg).
 
 ## Claude skills
 

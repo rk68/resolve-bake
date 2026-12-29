@@ -173,6 +173,39 @@ def test_waiting_ends_with_a_sent_note_and_brings_the_stars_along(tmp_path):
     assert wait().is_alive()  # nothing twice
 
 
+def test_a_hidden_version_leaves_the_lists_and_brings_no_older_one_back():
+    v = [video(1, "A", 1), video(1, "A2", 2, hidden=True), video(1, "B", 3)]
+    b = rb.columns(v, EMPTY, 10_000)
+    assert (b["ready"], b["reviewed"], b["replaced"]) == (["r1 B.mp4"], [], {"r1 A.mp4": "A2"})
+
+
+def test_versions_in_the_older_folder_are_shown(tmp_path):
+    for folder, name in (("previews", "r1 A2 - Harbour.mp4"), ("old", "r1 A - Harbour.mp4")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / name).write_bytes(b"x")
+    (tmp_path / "config.json").write_text('{"older": "old"}')
+    board = rb.Board(rb.read_config(tmp_path / "config.json"))
+    assert {f["v"]: Path(f["folder"]).name for f in board.files().values()} == {"A": "old", "A2": "previews"}
+
+
+def test_exports_count_the_favourites(tmp_path):
+    (tmp_path / "full").mkdir()
+    (tmp_path / "config.json").write_text('{"full_quality": "full"}')
+    board, picks = rb.Board(rb.read_config(tmp_path / "config.json")), {"a.mp4": {"star": True}, "b.mp4": {"star": True}, "c.mp4": {}}
+    assert board.exports(picks, 0) is None
+    for name in "ac":
+        (tmp_path / "full" / f"{name} - full quality.mp4").write_bytes(b"x")
+    made = (tmp_path / "full" / "a - full quality.mp4").stat().st_mtime
+    e = board.exports(picks, made + 9e5)
+    assert (e["done"], e["total"], e["drive"]) == (1, 2, None)
+    board.drive = {**board.drive, "ok": True, "full": {"a.mp4": True}}
+    assert board.exports(picks, made)["drive"] == 1
+    (tmp_path / "full" / "b - full quality.mp4").write_bytes(b"x")
+    assert board.exports(picks, made + 9e5)["drive"] == 1  # still one to upload
+    board.drive["full"]["b.mp4"] = True
+    assert board.exports(picks, made)["done"] == 2 and board.exports(picks, made + 9e5) is None
+
+
 # ---------- progress ----------
 
 T0 = datetime.datetime(2030, 5, 3, 12, 0)

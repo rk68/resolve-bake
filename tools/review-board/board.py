@@ -27,6 +27,7 @@ DEFAULTS = {
     "title": "Review board",
     "port": 8790,
     "previews": "previews",
+    "older": None,  # a second folder with previews, for versions you moved out of the way; they are shown all the same
     "checklist": "checklist.md",
     "progress": "progress.json",
     "data": "board-data",
@@ -50,7 +51,7 @@ def read_config(path):
     if unknown:
         raise ValueError("unknown settings: " + ", ".join(sorted(unknown)))
     c = {**DEFAULTS, **given}
-    for k in ("previews", "checklist", "progress", "data", "full_quality", "drive_db"):
+    for k in ("previews", "older", "checklist", "progress", "data", "full_quality", "drive_db"):
         if c[k]:
             c[k] = path.parent / Path(c[k]).expanduser()
     return c
@@ -59,13 +60,13 @@ def read_config(path):
 # ---------- picks: stars and notes ----------
 
 class Picks:
-    """One JSON file, preview name -> {star, notes, note, seen, ...}. Entries are only added to, never dropped or reordered.
+    """One JSON file, preview name -> {star, notes, note, seen, hidden, ...}. Entries are only added to, never dropped or reordered.
 
     notes: what was added, oldest first; "sent" is when it went out. note: the draft that is still in the text field."""
 
     def __init__(self, path, ticks=()):
         self.path, self.lock = Path(path), threading.Lock()
-        self.flags = {"star", "seen", *ticks}
+        self.flags = {"star", "seen", "hidden", *ticks}
 
     def read(self):
         """A missing file means no picks yet. A damaged one raises, so that it is never replaced by an empty one."""
@@ -101,7 +102,7 @@ class Picks:
                 entry["note"] = "\n".join(t for t in (entry["note"].rstrip(), x["text"]) if t)
             if "seen" in change:
                 entry["seen_at"] = now
-            if add or set(change) - {"seen", "note"}:
+            if add or set(change) - {"seen", "note", "hidden"}:
                 entry["time"] = now
             self.write(picks)
         return entry
@@ -253,7 +254,7 @@ def version_lines(videos):
 
 
 def columns(videos, checklist, now):
-    """Ready for review = finished, newest of its line, and no star, no note and not marked as seen."""
+    """Ready for review = finished, newest of its line, and no star, no note, not marked as seen and not hidden."""
     todo, doing, making = [], [], set()
     for s in checklist["sections"]:
         reel = reel_of(s)
@@ -278,6 +279,8 @@ def columns(videos, checklist, now):
             note, star = bool(with_notes(p)["notes"]), bool(p.get("star"))
             if not newest:
                 replaced[v["file"]] = line[-1]["v"]
+            if p.get("hidden"):
+                continue
             if star or newest and (note or p.get("seen")):
                 reviewed.append(((p.get("time") if note or star else p.get("seen_at")) or 0, v["file"]))
             elif newest:
@@ -367,21 +370,22 @@ class Board:
         self.drive = {"ok": False, "at": None, "previews": {}, "full": {}}
 
     def files(self):
-        out = {}
-        try:
-            names = os.listdir(self.c["previews"])
-        except OSError:
-            return out
-        for name in names:
+        out, found = {}, []
+        for folder in (self.c["older"], self.c["previews"]):
+            try:
+                found += [(folder, name) for name in os.listdir(folder)] if folder else []
+            except OSError:
+                pass
+        for folder, name in found:
             m = re.search(self.c["pattern"], name)
             if not m or name.startswith(".") or not re.fullmatch(r"[A-Z]\d*[a-z]?", m["version"]):
                 continue
             try:
-                s = os.stat(self.c["previews"] / name)
+                s = os.stat(folder / name)
             except OSError:
                 continue
             key = hashlib.sha1(f"{name}|{s.st_size}|{int(s.st_mtime)}".encode()).hexdigest()[:12]
-            out[key] = {"id": key, "file": name, "reel": int(m["reel"]), "v": m["version"], "name": m["name"], "size": s.st_size, "t": s.st_mtime}
+            out[key] = {"id": key, "file": name, "folder": str(folder), "reel": int(m["reel"]), "v": m["version"], "name": m["name"], "size": s.st_size, "t": s.st_mtime}
         return out
 
     def full(self):
@@ -419,15 +423,15 @@ class Board:
         def there(path):
             size = os.path.getsize(path)
             return any(z == size and self.md5(path).encode() in proto for z, proto in known.get(path.name, []))
-        self.drive = {"previews": {f["file"]: there(self.c["previews"] / f["file"]) for f in self.files().values()},
+        self.drive = {"previews": {f["file"]: there(Path(f["folder"]) / f["file"]) for f in self.files().values()},
                       "full": {name: there(path) for name, path in self.full().items()}, "ok": True, "at": time.time()}
 
-    def make_poster(self, key, name):
+    def make_poster(self, key, path):
         """Three moments, keep the one with the most in it, so that a dark moment never becomes the picture."""
         made = []
         for i, at in enumerate(("1", "4", "8")):
             tmp = self.posters / f"{key}.{i}.tmp.jpg"
-            subprocess.run([*self.c["poster_command"], "ffmpeg", "-v", "error", "-y", "-threads", "1", "-ss", at, "-i", str(self.c["previews"] / name),
+            subprocess.run([*self.c["poster_command"], "ffmpeg", "-v", "error", "-y", "-threads", "1", "-ss", at, "-i", str(path),
                             "-frames:v", "1", "-threads", "1", "-vf", "scale=560:-2", str(tmp)], timeout=900, capture_output=True, stdin=subprocess.DEVNULL)
             if tmp.exists():
                 made.append(tmp)
@@ -436,6 +440,21 @@ class Board:
             os.replace(made.pop(), self.posters / f"{key}.jpg")
         for tmp in made:
             tmp.unlink()
+
+    def exports(self, picks, now):
+        """How many favourites have their full-quality file, and how many of those are in Drive. None without such a folder, before the first
+        file, and a day after the last one."""
+        stars, full = [name for name, p in picks.items() if p.get("star")], self.full()
+        times = []
+        for name in stars:
+            try:
+                times.append(os.path.getmtime(full[name]))
+            except (KeyError, OSError):
+                pass
+        drive = sum(bool(self.drive["full"].get(name)) for name in stars) if self.drive["ok"] else None
+        if not times or len(times) == len(stars) and drive in (None, len(stars)) and now - max(times) > 86400:
+            return None
+        return {"total": len(stars), "done": len(times), "drive": drive, "now": None, "waiting": False, "eta": None}
 
     def background(self):
         tried = set()
@@ -450,7 +469,7 @@ class Board:
                 if key not in tried and shutil.which("ffmpeg") and time.time() - f["t"] > 20 and not (self.posters / f"{key}.jpg").exists():
                     tried.add(key)
                     try:
-                        self.make_poster(key, f["file"])
+                        self.make_poster(key, Path(f["folder"]) / f["file"])
                     except Exception as e:
                         print("no poster for", f["file"], e, flush=True)
             time.sleep(60)
@@ -476,7 +495,7 @@ class Board:
         videos.sort(key=lambda v: (v["reel"], v["v"]))
         app = {"title": self.c["title"], "drive": bool(self.c["drive_db"]), "missing": "The folder with the previews can't be found.",
                "ticks": self.c["ticks"], "figures": [], "tables": []}
-        return {"app": app, "videos": videos, "checklist": checklist, "board": columns(videos, checklist, now), "plan": plan, "picks_bad": bad,
+        return {"app": app, "videos": videos, "checklist": checklist, "board": columns(videos, checklist, now), "plan": plan, "exports": self.exports(picks, now), "picks_bad": bad,
                 "drive_at": d["at"], "drive_ok": d["ok"], "found": os.path.isdir(self.c["previews"]), "now": now}
 
 
@@ -536,7 +555,7 @@ def handler(board, port):
                 self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
             self.end_headers()
             try:
-                with open(board.c["previews"] / f["file"], "rb") as h:
+                with open(Path(f["folder"]) / f["file"], "rb") as h:
                     h.seek(first)
                     left = last - first + 1
                     while left > 0 and (block := h.read(min(left, 1 << 18))):
