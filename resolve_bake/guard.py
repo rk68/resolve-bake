@@ -2,6 +2,7 @@
 
 Video tools can fill the memory within seconds, and macOS then swaps until nothing responds. This waits for its turn and for a
 calm machine, runs the command at low priority, and stops that command (never anything else) when memory gets tight.
+Jobs run in the order they were started, except that a job marked as first goes ahead of the ones that are only waiting.
 """
 import fcntl
 import os
@@ -69,38 +70,85 @@ def _stop(p):
             pass
 
 
-def _until(ready, patience, message, every):
-    end = time.monotonic() + patience
-    while not ready():
-        if time.monotonic() > end:
-            raise BakeError(message())
-        time.sleep(every)
+def _take(f):
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
 
 
-def run(command, lim=Limits(), patience=900, slot=None, log=None, threads=2, every=1.5):
-    """Returns the command's own exit code, or 75 if it was stopped. slot: file that all guarded jobs share."""
+class Line:
+    """The jobs that wait: one file each, named so that sorting gives the order. A waiting job keeps its file locked, so the file of
+    a job that was killed is recognised by its open lock and removed, whatever process has its number now."""
+
+    def __init__(self, folder, first=False):
+        folder.mkdir(exist_ok=True)
+        self.path = folder / f"{0 if first else 1}-{time.time_ns():020}-{os.getpid()}"
+        part = folder / f".{self.path.name}"
+        self.file = open(part, "w")
+        _take(self.file)
+        os.rename(part, self.path)  # only visible once it is locked
+
+    def my_turn(self):
+        for other in sorted(self.path.parent.glob("[01]-*")):
+            if other.name >= self.path.name:
+                return True
+            try:
+                with open(other) as f:
+                    if not _take(f):
+                        return False
+                    other.unlink()
+            except FileNotFoundError:
+                pass  # it has just started, or someone else tidied it up
+        return True
+
+    def leave(self):
+        self.path.unlink(missing_ok=True)
+        self.file.close()
+
+
+def run(command, lim=Limits(), patience=900, slot=None, log=None, threads=2, every=1.5, first=False):
+    """Returns the command's own exit code, or 75 if it was stopped. slot: file that all guarded jobs share.
+
+    first: go ahead of all waiting jobs, behind earlier ones that were also marked first. The running job is never interrupted."""
     if sys.platform != "darwin":
         raise BakeError("guard reads memory the macOS way and only works there")
-    lock = open(slot or Path(tempfile.gettempdir()) / "resolve-bake.guard", "a")
-
-    def turn():
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            return False
+    slot = Path(slot or Path(tempfile.gettempdir()) / "resolve-bake.guard")
+    lock, line = open(slot, "a"), Line(slot.with_name(slot.name + ".queue"), first)
 
     def calm():
         f, s = state()
         return f >= lim.start_free and s <= lim.start_swap_mb and os.getloadavg()[0] <= lim.start_load
+
+    def wait():
+        """Until it is this job's turn and the computer is calm. The slot is only held once both are true, so a job that goes first can still pass."""
+        end, said = time.monotonic() + patience, set()
+        while True:
+            if not (line.my_turn() and _take(lock)):
+                problem = "Another guarded job is still running or ahead in the queue"
+            elif calm():
+                return
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                problem = "The computer isn't calm enough to start: {:.0f}% free, {:.0f} MB swap, load {:.0f}".format(*state(), os.getloadavg()[0])
+            kind = problem[:12]
+            if kind not in said:
+                print(f"waiting: {problem}", file=sys.stderr, flush=True)
+                if said and "calm" in problem:  # its turn has come: the patience for a calm computer starts now
+                    end = time.monotonic() + patience
+                said.add(kind)
+            if time.monotonic() > end:
+                raise BakeError(problem)
+            time.sleep(every)
 
     def interrupted(*_):
         raise KeyboardInterrupt
 
     p, top, why, old = None, 0., None, signal.signal(signal.SIGTERM, interrupted)
     try:
-        _until(turn, patience, lambda: "Another guarded job is still running", every)
-        _until(calm, patience, lambda: "The computer isn't calm enough to start: {:.0f}% free, {:.0f} MB swap, load {:.0f}".format(*state(), os.getloadavg()[0]), every)
+        wait()
+        line.leave()
         n = str(threads)
         env = dict(os.environ, OMP_NUM_THREADS=n, OPENBLAS_NUM_THREADS=n, VECLIB_MAXIMUM_THREADS=n, OPENCV_FOR_THREADS_NUM=n)
         try:
@@ -119,6 +167,7 @@ def run(command, lim=Limits(), patience=900, slot=None, log=None, threads=2, eve
     finally:
         if p and p.poll() is None:
             _stop(p)
+        line.leave()
         lock.close()
         signal.signal(signal.SIGTERM, old)
     if log and p:

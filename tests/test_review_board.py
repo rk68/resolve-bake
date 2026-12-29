@@ -106,8 +106,8 @@ def test_picks_keep_every_note_and_the_order(tmp_path):
     got = json.loads(f.read_text())
     assert list(got) == ["z.mp4", "a.mp4", "new.mp4"]
     assert got["z.mp4"] == old["z.mp4"]
-    assert got["a.mp4"] == {**old["a.mp4"], "seen": True, "seen_at": 11}  # "seen" alone doesn't touch the time of the note
-    assert got["new.mp4"] == {"star": False, "note": "hello", "time": 10}
+    assert got["a.mp4"] == {**old["a.mp4"], "notes": [], "seen": True, "seen_at": 11}  # "seen" alone doesn't touch the time of the note
+    assert got["new.mp4"] == {"star": False, "note": "hello", "notes": []}  # a draft, so it has no time yet
     assert [x.name for x in tmp_path.iterdir()] == ["picks.json"]
 
 
@@ -126,6 +126,51 @@ def test_many_changes_at_once(tmp_path):
     [j.start() for j in jobs]
     [j.join() for j in jobs]
     assert {k: v["note"] for k, v in p.read().items()} == {f"{i}.mp4": str(i) for i in range(40)}
+
+
+def test_notes_wait_until_all_are_sent(tmp_path):
+    f = tmp_path / "picks.json"
+    f.write_text(json.dumps({"old.mp4": {"star": False, "note": "from before", "time": 3}}))
+    p = rb.Picks(f)
+    p.change("a.mp4", {"note": "slo"}, now=5)  # still typing
+    p.change("a.mp4", {"add": {"id": "n1", "text": " slower start "}}, now=6)
+    p.change("a.mp4", {"add": {"id": "n1", "text": " slower start "}}, now=7)  # the answer got lost, so the page asks again
+    p.change("b.mp4", {"add": {"id": "n2", "text": "other song"}, "star": True}, now=8)
+    assert p.read()["a.mp4"]["notes"] == [{"id": "n1", "t": 6, "text": "slower start"}]
+    assert p.read()["a.mp4"]["note"] == ""
+    p.change("b.mp4", {"note": "and shorter"}, now=9)
+    assert p.change("b.mp4", {"back": "n2"}, now=9)["note"] == "and shorter\nother song"  # taken back to change it, nothing typed is lost
+    assert [x.split(" | ")[0] for x in rb.news(p.read()).values()] == ["NOTE", "STAR"]  # only the old note is out
+    assert p.send(now=10) == 1
+    assert p.change("a.mp4", {"back": "n1"}, now=11)["notes"][0]["sent"] == 10  # too late to take it back
+    assert p.send(now=12) == 0
+    assert p.read()["old.mp4"]["notes"] == [{"id": "first", "t": 3, "text": "from before", "sent": 3}]
+
+
+def test_a_note_takes_it_out_of_ready_but_a_draft_does_not():
+    assert ready([video(1, "A", 1, note="", notes=[{"id": "x", "t": 1, "text": "darker"}])]) == []
+    assert ready([video(1, "A", 1, note="dar", notes=[])]) == ["r1 A"]
+
+
+def test_waiting_ends_with_a_sent_note_and_brings_the_stars_along(tmp_path):
+    p, got = rb.Picks(tmp_path / "picks.json"), []
+    p.change("old.mp4", {"add": {"id": "n0", "text": "known"}})
+    p.send()
+
+    def wait():
+        t = threading.Thread(target=lambda: got.append(rb.wait_for_notes(p, tmp_path / "seen.json", every=.02, calm=.1)), daemon=True)
+        t.start()
+        t.join(.4)
+        return t
+    t = wait()
+    p.change("a.mp4", {"star": True})
+    p.change("b.mp4", {"add": {"id": "n1", "text": "darker"}})
+    t.join(.4)
+    assert t.is_alive()  # a star and a note that isn't sent yet
+    p.send()
+    t.join(5)
+    assert got == [["STAR | a.mp4", "NOTE | b.mp4 | darker"]]
+    assert wait().is_alive()  # nothing twice
 
 
 # ---------- progress ----------
@@ -241,7 +286,12 @@ def test_server_saves_a_note_and_sends_part_of_a_video(server):
     assert json.loads((folder / "board-data" / "picks.json").read_text())[v["file"]]["note"] == "nice"
     assert ask("GET", "/video/" + v["id"], Range="bytes=10-12") == (206, bytes([10, 11, 12]))
     assert ask("GET", "/video/" + v["id"], Range="bytes=500-")[0] == 416
+    assert json.loads(ask("POST", "/pick", json.dumps({"id": v["id"], "add": {"id": "n", "text": "slower"}}))[1])["pick"]["notes"][0]["text"] == "slower"
+    assert ask("POST", "/pick", json.dumps({"id": v["id"], "add": {"id": "n", "text": " "}}))[0] == 400
+    assert ask("POST", "/pick", json.dumps({"id": v["id"], "add": "x"}))[0] == 400
+    assert json.loads(ask("POST", "/send", "{}")[1]) == {"sent": 1}
     (folder / "board-data" / "picks.json").write_text("{broken")
+    assert ask("POST", "/send", "{}")[0] == 500
     assert ask("POST", "/pick", json.dumps({"id": v["id"], "star": True}))[0] == 500
     assert json.loads(ask("GET", "/data")[1])["picks_bad"] is True
 
@@ -250,6 +300,7 @@ def test_server_refuses_strangers_and_other_files(server):
     ask, _ = server
     assert ask("GET", "/data", Host="evil.example")[0] == 403
     assert ask("POST", "/pick", "{}", Origin="http://evil.example")[0] == 403
+    assert ask("POST", "/send", "{}", Origin="http://evil.example")[0] == 403
     assert ask("POST", "/pick", "[]")[0] == 400
     for path in ("/../secret.txt", "/video/../../secret.txt", "/poster/..%2f..%2fsecret.txt", "/config.json"):
         assert ask("GET", path)[0] == 404

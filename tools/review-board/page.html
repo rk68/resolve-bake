@@ -54,13 +54,17 @@ summary{cursor:pointer;display:flex;gap:8px;align-items:center;min-height:44px;f
 .tile{display:block;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}.tile:hover{border-color:var(--accent)}.tile .pic{aspect-ratio:4/3;background:#000;display:grid;place-items:center;color:#fff}.tile img{width:100%;height:100%;object-fit:contain;display:block}
 .tile .cap{padding:9px 12px 11px;display:flex;align-items:center;gap:8px}.tile .cap>span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tile svg{width:17px;height:17px;color:var(--soft)}.tile .star svg,.item .star svg,.star.on svg{fill:currentColor;color:var(--accent)}
 /* review */
-.rv{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px 24px;align-items:start}.rvhead{grid-column:1/-1;display:flex;align-items:center;gap:12px}.rvhead h1{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rv{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px 24px;align-items:start}.rvhead{grid-column:1/-1;display:flex;align-items:center;gap:12px}.rvhead .btn{flex:none;min-height:42px}.rvhead h1{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ico{width:42px;height:42px;display:grid;place-items:center;border-radius:8px;border:1px solid var(--line);background:var(--card);flex:none}.ico:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}.ico:disabled{opacity:.4;cursor:default}
 .rv video{width:100%;height:calc(100vh - 130px);min-height:260px;background:#000;border-radius:10px;display:block;object-fit:contain}
 .panel{display:flex;flex-direction:column;gap:12px}.acts{display:flex;gap:10px}
 .btn{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 14px;border:1px solid var(--line);background:var(--card);border-radius:8px;font-weight:500}.btn:hover{border-color:var(--accent)}.btn.on{background:var(--tint);border-color:var(--accent);color:var(--accent)}.btn.go{background:var(--accent);border-color:var(--accent);color:var(--on)}
 textarea{width:100%;min-height:132px;max-height:46vh;field-sizing:content;font:inherit;font-size:16px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;resize:vertical}
 .say{min-height:19px}
+.send{display:flex;gap:10px;align-items:center}.send .btn{flex:none;min-width:128px}.btn:disabled{opacity:.45;cursor:default}.send .say{min-width:0}
+.sent{display:flex;flex-direction:column;gap:8px;max-height:34vh;overflow-y:auto}.sent li{background:var(--tint);border-radius:8px;padding:9px 12px}.sent li.wait{background:none;border:1px dashed var(--line)}.sent li>div{display:flex;gap:10px;justify-content:space-between;align-items:center}.sent button{color:var(--accent);font-weight:500;font-size:13px;min-height:28px;padding:0 4px}
+#out{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;background:var(--tint);border-radius:10px;padding:11px 12px 11px 16px;margin-bottom:20px}#out[hidden]{display:none}#out p{flex:1 1 200px;min-width:0}#out .btn{flex:none}
+.sent p{white-space:pre-wrap;overflow-wrap:anywhere}
 /* favourites and backup */
 .favs li{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}.favs img{width:92px;aspect-ratio:4/3;object-fit:cover;border-radius:7px;background:#000;display:block}.favs .t{flex:1 1 200px;min-width:0}.favs .tag{display:inline-block;margin:5px 6px 0 0}
 .tick{display:flex;gap:8px;align-items:center;min-height:40px;cursor:pointer}.tick input{width:19px;height:19px;margin:0;accent-color:var(--accent)}
@@ -75,7 +79,7 @@ textarea{width:100%;min-height:132px;max-height:46vh;field-sizing:content;font:i
 </head>
 <body>
 <nav id="side" aria-label="Main"></nav>
-<main><p id="warn" role="alert" hidden></p><div id="view" tabindex="-1"></div></main>
+<main><p id="warn" role="alert" hidden></p><div id="out" hidden></div><div id="view" tabindex="-1"></div></main>
 <script>
 const $=i=>document.getElementById(i);
 const E=(t,a={},...c)=>{const e=document.createElement(t);for(const k in a){if(k.startsWith("on"))e.addEventListener(k.slice(2),a[k]);else if(a[k]!=null&&a[k]!==false)e.setAttribute(k,a[k])}e.append(...c.flat().filter(x=>x!=null&&x!==false));return e};
@@ -109,9 +113,10 @@ async function go(){
 }
 async function send(f,change){
  const v=vid(f);if(!v)return false;
- rev++;saving++;let ok=false;
- try{ok=(await fetch("/pick",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:v.id,...change}),keepalive:true})).ok}catch{}
- rev++;saving--;if(ok)Object.assign(vid(f)?.pick||{},change);
+ rev++;saving++;let ok=false,got=null;
+ try{const a=await fetch("/pick",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:v.id,...change}),keepalive:true});ok=a.ok;if(ok)got=(await a.json()).pick}catch{ok=false}
+ rev++;saving--;const p=vid(f)?.pick;
+ if(ok&&p){if(got){p.notes=got.notes;p.note=got.note}if(!change.add&&!change.back)Object.assign(p,change)}
  go();return ok;
 }
 /* notes: what is typed stays here until the server has it, also when you go to another view */
@@ -122,7 +127,42 @@ async function keep(f){
  if(n.base===t){n.failed=false;if(n.now!==t)n.timer=setTimeout(()=>keep(f),400)}
  saidNote(f);
 }
-function saidNote(f){const s=$("say");if(s&&R.file===f){const n=note(f),t=n.now===n.base?(s.dataset.used?"Saved":""):n.failed?"Not saved yet, trying again":"Saving…";if(s.textContent!==t)s.textContent=t}}
+// a note that is not sent yet goes back into the field
+async function back(f,id){
+ const n=note(f);if(n.busy||n.sending)return;clearTimeout(n.timer);if(n.now!==n.base){await keep(f);if(n.now!==n.base)return}
+ n.busy=true;const t=n.now,ok=await send(f,{back:id});if(ok){const b=vid(f)?.pick.note||"";if(n.now===t)n.now=b;n.base=b;n.done=false}n.busy=false;
+ if(R.file===f&&$("note")){$("note").value=n.now;render();saidNote(f);$("note").focus()}
+}
+// all waiting notes of all videos go out together
+const waiting=()=>D.videos.reduce((a,v)=>a+(v.pick.notes||[]).filter(x=>!x.sent).length,0);
+let out={busy:false,said:"",timer:0};
+async function sendAll(){
+ if(out.busy)return;out.busy=true;out.said="";const f=R.file;render();
+ if(f)await keep(f);rev++;saving++;let k=-1;
+ try{const a=await fetch("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});if(a.ok)k=(await a.json()).sent}catch{}
+ rev++;saving--;out.busy=false;
+ if(k>=0)for(const v of D.videos)for(const x of v.pick.notes||[])x.sent=x.sent||Date.now()/1000;
+ if(k>=0){for(const n of text.values())n.done=false;if(R.file)saidNote(R.file)}
+ out.said=k<0?"Not sent, please try again":k?(k===1?"1 note":k+" notes")+" sent":"";clearTimeout(out.timer);if(k>=0)out.timer=setTimeout(()=>{out.said="";render()},6000);
+ render();go();
+}
+const sendButton=(w,key)=>E("button",{class:"btn go","data-f":key,disabled:out.busy?"":null,onclick:sendAll},out.busy?"Sending…":"Send "+(w===1?"1 note":"all "+w+" notes"));
+function outbox(){
+ const w=waiting(),el=$("out"),rv=R.view==="review",d=[...D.videos].filter(v=>(v.pick.note||"").trim()).length;
+ el.hidden=rv||!w&&!out.said;
+ put(el,[w,d,out.busy,out.said],()=>[E("p",{role:"status"},w?E("strong",{},w===1?"1 note is waiting":w+" notes are waiting"):null,out.said?(w?" · ":"")+out.said:w&&d?E("span",{class:"soft"}," · "+(d===1?"1 draft is":d+" drafts are")+" not added yet"):null),w?sendButton(w,"sendall"):null]);
+}
+// the button: what is typed becomes a note of its own, then the field is empty for the next one
+async function submit(f){
+ const n=note(f);if(n.sending||!n.now.trim())return;
+ n.sending=true;n.lost=n.done=false;clearTimeout(n.timer);saidNote(f);
+ while(n.busy)await new Promise(r=>setTimeout(r,50));   // a draft on its way has to arrive first
+ n.busy=true;const t=n.now;if(n.idOf!==t){n.idOf=t;n.id=Date.now().toString(36)+Math.random().toString(36).slice(2,8)}
+ if(await send(f,{add:{id:n.id,text:t.trim()}})){n.base="";n.failed=false;n.done=true;n.idOf=null;if(n.now===t){n.now="";if(R.file===f&&$("note"))$("note").value=""}}else n.lost=true;
+ n.busy=n.sending=false;if(!n.lost&&n.now!==n.base)n.timer=setTimeout(()=>keep(f),400);
+ saidNote(f);if(R.file===f)render();
+}
+function saidNote(f){const s=$("say");if(s&&R.file===f){const n=note(f),t=n.sending?"Adding…":n.lost?"Not added, please try again":n.done&&!n.now?"Added, send it when you're ready":n.now===n.base?(n.now.trim()?"Draft, not added yet":""):n.failed?"Draft not saved yet, trying again":"Saving draft…";if(s.textContent!==t)s.textContent=t;$("submit").disabled=n.sending||!n.now.trim()}}
 addEventListener("pagehide",()=>{for(const f of text.keys())keep(f)});
 document.addEventListener("visibilitychange",()=>{if(document.hidden)for(const f of text.keys())keep(f);else go()});
 
@@ -138,7 +178,8 @@ function put(el,data,build){
 function fold(key,title,...kids){const d=E("details",{open:opened.has(key)?"":null},E("summary",{"data-f":"fold-"+key},icon("right"),title),E("div",{class:"fold"},...kids));d.addEventListener("toggle",()=>{d.open?opened.add(key):opened.delete(key);mem.set("open",[...opened])});return d}
 const STATE={DONE:"Done",NOW:"Now",NEXT:"Next","TO DO":"To do",Maybe:"Maybe"};
 const line=l=>E("li",{},l.state?E("span",{class:"tag"+(l.state==="NOW"?" on":"")},STATE[l.state]):null,l.state?" ":null,(l.group?l.group+": ":"")+l.text+(l.extra?" ("+l.extra+")":""),l.sub.length?E("ul",{},l.sub.map(x=>E("li",{},x))):null);
-const marks=v=>[v.pick.star?E("span",{class:"star",title:"Favourite",role:"img","aria-label":"Favourite"},icon("star")):null,(v.pick.note||"").trim()?E("span",{title:"Has your note",role:"img","aria-label":"Has your note"},icon("note")):null,v.pick.seen&&!v.pick.star&&!(v.pick.note||"").trim()?E("span",{title:"Seen",role:"img","aria-label":"Seen"},icon("check")):null];
+const has=v=>!!v.pick.notes?.length;
+const marks=v=>[v.pick.star?E("span",{class:"star",title:"Favourite",role:"img","aria-label":"Favourite"},icon("star")):null,has(v)?E("span",{title:"Has your note",role:"img","aria-label":"Has your note"},icon("note")):null,v.pick.seen&&!v.pick.star&&!has(v)?E("span",{title:"Seen",role:"img","aria-label":"Seen"},icon("check")):null];
 const thumb=v=>v.poster?E("img",{src:"/poster/"+v.id,alt:"",loading:"lazy"}):null;
 const reelOf=s=>+((/^Reel (\d+)/.exec(s.title)||[])[1]||0);
 const reels=()=>[...new Set([...D.checklist.sections.map(reelOf).filter(Boolean),...D.videos.map(v=>v.reel)])].sort((a,b)=>a-b);
@@ -163,7 +204,7 @@ const VIEWS={
   const task=x=>E("li",{class:"item"},E("a",{href:x.reel?"#/reels/"+x.reel:"#/overview",title:x.full,onclick:e=>{if(!x.reel){e.preventDefault();const d=$("rest").querySelector("details");d.open=true;d.scrollIntoView({block:"start"})}}},x.reel?E("em",{},"Reel "+x.reel+(x.v?" "+x.v:"")):null,E("span",{class:"t"},cap(x.name)),x.next?E("span",{class:"tag"},"Next"):null));
   const film=(f,r)=>{const v=vid(f);return v?E("li",{class:"item"},E("a",{href:"#/review/"+slug(v),"data-f":f,title:v.name},r?thumb(v):null,E("em",{},"Reel "+v.reel+" "+v.v),E("span",{class:"t"},cap(v.name)),...(r?[]:marks(v))),r?E("button",{"data-f":"seen "+f,"aria-label":"Mark reel "+v.reel+" "+v.v+" as seen",onclick:e=>{e.currentTarget.disabled=true;const b=e.currentTarget;send(f,{seen:true}).then(ok=>{if(!ok){b.disabled=false;b.textContent="Try again"}})}},"Seen"):null):null};
   const col=(k,t,c,list,draw,n,empty)=>E("section",{class:"col "+c,"aria-label":t},E("header",{},E("h2",{},t),E("span",{class:"num"},list.length)),list.length?E("ul",{"data-s":k},(all.has(k)?list:list.slice(0,n)).map(x=>draw(x)),list.length>n?E("li",{},E("button",{class:"more","data-f":"more "+k,onclick:()=>{all.has(k)?all.delete(k):all.add(k);render()}},all.has(k)?"Show fewer":"+ "+(list.length-n)+" more")):null):E("p",{class:"none"},empty));
-  put($("cols"),[b,[...all],[...b.ready,...b.reviewed].map(f=>{const v=vid(f);return v&&[v.id,v.poster,v.pick.star,!!v.pick.note,v.pick.seen]})],()=>E("div",{class:"cols"},
+  put($("cols"),[b,[...all],[...b.ready,...b.reviewed].map(f=>{const v=vid(f);return v&&[v.id,v.poster,v.pick.star,has(v),v.pick.seen]})],()=>E("div",{class:"cols"},
    col("todo","To do","",b.todo,task,6,"Nothing left"),col("progress","In progress","now",b.progress,task,6,"Nothing right now"),
    col("ready","Ready for review","main",b.ready,f=>film(f,true),7,"All reviewed"),col("reviewed","Reviewed","",b.reviewed,f=>film(f,false),6,"Nothing yet")));
   const s=D.checklist.sections;put($("rest"),s,()=>E("div",{class:"gap"},fold("list","Checklist",D.checklist.updated?E("p",{class:"soft small"},"Updated "+D.checklist.updated):null,...s.flatMap(x=>[E("h2",{},x.title),x.feedback?E("p",{class:"soft"},x.feedback):null,E("ul",{},x.lines.map(line))]))));
@@ -173,7 +214,7 @@ const VIEWS={
   put($("tabs"),[rs,n,D.board.ready],()=>E("div",{class:"tabs"},rs.map(r=>{const w=D.board.ready.some(f=>vid(f)?.reel===r);return E("a",{href:"#/reels/"+r,"data-f":"tab"+r,"aria-label":"Reel "+r+(w?", waiting for review":""),"aria-current":r===n?"page":null},String(r),w?E("i"):null)})));
   const s=D.checklist.sections.find(x=>reelOf(x)===n),v=D.videos.filter(x=>x.reel===n).sort((a,b)=>b.t-a.t),old=x=>D.board.replaced[x.file]&&!x.pick.star;
   const tile=x=>E("a",{class:"tile",href:"#/review/"+slug(x),"data-f":x.file},E("div",{class:"pic"},thumb(x)||icon("reels")),E("div",{class:"cap"},E("span",{title:x.name},E("strong",{},x.v)," ",E("span",{class:"soft"},cap(x.name))),ready(x.file)?E("span",{class:"tag on"},"Review"):null,...marks(x)));
-  put($("reel"),[s,D.board.ready,v.map(x=>[x.id,x.poster,x.pick.star,!!x.pick.note,x.pick.seen,old(x)])],()=>{
+  put($("reel"),[s,D.board.ready,v.map(x=>[x.id,x.poster,x.pick.star,has(x),x.pick.seen,old(x)])],()=>{
    const a=v.filter(x=>!old(x)),o=v.filter(old);
    return[E("h1",{class:"head"},"Reel "+n+(s&&s.title.includes(":")?" · "+cap(s.title.split(":").slice(1).join(":").trim()):"")),a.length?E("div",{class:"grid"},a.map(tile)):E("p",{class:"none"},"No videos yet"),
     E("div",{class:"gap"},o.length?fold("old"+n,"Older versions ("+o.length+")",E("div",{class:"grid"},o.map(tile))):null,s&&(s.lines.length||s.feedback)?fold("tasks"+n,"Checklist",s.feedback?E("p",{class:"soft"},"Your feedback: "+s.feedback):null,E("ul",{},s.lines.map(line))):null)]});
@@ -185,18 +226,23 @@ const VIEWS={
   R.next=next;R.prev=prev;
   if(!$("rv")||$("rv").file!==v.file){
    const el=E("div",{class:"rv",id:"rv"},E("header",{class:"rvhead",id:"rvhead"}),E("video",{id:"player",controls:"",playsinline:"",preload:"none"}),
-    E("aside",{class:"panel"},E("div",{class:"acts",id:"acts"}),E("textarea",{id:"note",placeholder:"Your note",maxlength:10000,"aria-label":"Your note",oninput:e=>{n.now=e.target.value;n.failed=false;$("say").dataset.used=1;clearTimeout(n.timer);n.timer=setTimeout(()=>keep(v.file),800);saidNote(v.file)},onblur:()=>keep(v.file)}),E("p",{class:"say soft small",id:"say",role:"status"}),E("div",{id:"about"})));
+    E("aside",{class:"panel"},E("div",{class:"acts",id:"acts"}),E("div",{id:"notes"}),E("textarea",{id:"note",maxlength:10000,"aria-label":"Your note",oninput:e=>{n.now=e.target.value;n.failed=n.lost=n.done=false;clearTimeout(n.timer);n.timer=setTimeout(()=>keep(v.file),800);saidNote(v.file)},onkeydown:e=>{if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)){e.preventDefault();submit(v.file)}},onblur:()=>keep(v.file)}),E("div",{class:"send"},E("button",{class:"btn go",id:"submit",disabled:"",onclick:()=>submit(v.file)},"Add note"),E("p",{class:"say soft small",id:"say",role:"status"})),E("div",{id:"about"})));
    el.file=v.file;$("view").replaceChildren(el);$("note").value=n.now;saidNote(v.file);
   }
   const p=$("player"),key=v.id+v.poster;
   if(p.key!==key&&(p.paused||p.error)){if(p.dataset.id!==v.id){p.src="/video/"+v.id;p.dataset.id=v.id}if(v.poster)p.poster="/poster/"+v.id;p.key=key;if(play){play=false;p.play().catch(()=>{})}}
-  if(!n.busy&&n.now===n.base&&(v.pick.note||"")!==n.base){n.now=n.base=v.pick.note||"";$("note").value=n.now} // changed in another window
+  if(n.lost&&!n.busy&&v.pick.notes?.some(x=>x.id===n.id)){n.lost=false;n.done=true;n.base=v.pick.note||"";if(n.now===n.idOf){n.now="";$("note").value=""}n.idOf=null;saidNote(v.file);if(n.now!==n.base)keep(v.file)} // it had arrived, only the answer was lost
+  if(!n.busy&&n.now===n.base&&(v.pick.note||"")!==n.base){n.now=n.base=v.pick.note||"";$("note").value=n.now;saidNote(v.file)} // changed in another window
+  put($("notes"),v.pick.notes||[],()=>has(v)?E("ul",{class:"sent","data-s":"sent","aria-label":"Your notes"},v.pick.notes.map(x=>E("li",{class:x.sent?null:"wait"},E("p",{},x.text),E("div",{},E("span",{class:"soft small num"},x.sent?"Sent "+time(x.sent>1?x.sent:x.t).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"Not sent yet"),x.sent?null:E("button",{"data-f":"back "+x.id,onclick:()=>back(v.file,x.id)},"Edit"))))):null);
+  const sent=$("notes").firstChild;if(sent&&$("notes").count!==v.pick.notes.length){$("notes").count=v.pick.notes.length;sent.scrollTop=sent.scrollHeight} // the newest one in view
+  $("note").placeholder=has(v)?"Add another note":"Your note";
   const w=D.board.ready.length;
-  put($("rvhead"),[from,v.reel,v.v,v.name,!!prev,!!next,w],()=>[E("a",{class:"ico",href:from,title:"Close","aria-label":"Close","data-f":"close"},icon("close")),E("h1",{title:v.name},"Reel "+v.reel+" "+v.v+" · "+cap(v.name)),E("span",{class:"soft small num waiting"},w?w+" to review":"All reviewed"),E("button",{class:"ico",title:"Previous","aria-label":"Previous","data-f":"prev",disabled:prev?null:"",onclick:()=>step(R.prev)},icon("left")),E("button",{class:"ico",title:"Next to review","aria-label":"Next to review","data-f":"next",disabled:next?null:"",onclick:()=>step(R.next)},icon("right"))]);
+  const wt=waiting();
+  put($("rvhead"),[from,v.reel,v.v,v.name,!!prev,!!next,w,wt,out.busy,out.said],()=>[E("a",{class:"ico",href:from,title:"Close","aria-label":"Close","data-f":"close"},icon("close")),E("h1",{title:v.name},"Reel "+v.reel+" "+v.v+" · "+cap(v.name)),out.said?E("span",{class:"small",role:"status"},out.said):null,wt?sendButton(wt,"sendall"):E("span",{class:"soft small num waiting"},w?w+" to review":"All reviewed"),E("button",{class:"ico",title:"Previous","aria-label":"Previous","data-f":"prev",disabled:prev?null:"",onclick:()=>step(R.prev)},icon("left")),E("button",{class:"ico",title:"Next to review","aria-label":"Next to review","data-f":"next",disabled:next?null:"",onclick:()=>step(R.next)},icon("right"))]);
   const seen=!!v.pick.seen,star=!!v.pick.star,rd=ready(v.file);
-  put($("acts"),[seen,star,rd,!!next],()=>[E("button",{class:"btn star"+(star?" on":""),"aria-pressed":String(star),"data-f":"star",onclick:()=>mark({star:!star})},icon("star"),"Favourite"),rd||seen&&!star&&!n.base.trim()?E("button",{class:"btn "+(seen?"on":"go"),"aria-pressed":String(seen),"data-f":"seen",onclick:()=>mark({seen:!seen},!seen)},icon("check"),"Seen"):next?E("button",{class:"btn go","data-f":"seen",onclick:()=>step(R.next)},"Next",icon("right")):null]);
-  const same=D.videos.filter(x=>x.reel===v.reel&&x.v[0]===v.v[0]&&x.t<v.t&&(x.pick.note||"").trim()).sort((a,b)=>b.t-a.t)[0];
-  put($("about"),[v.changes,v.size,v.t,D.app.drive&&v.drive,same&&same.pick.note],()=>[v.changes.length?fold("changes","What changed",E("ul",{},v.changes.map(x=>E("li",{},cap(x))))):null,same?fold("before","Your note on "+same.v,E("p",{style:"white-space:pre-wrap"},same.pick.note.trim())):null,
+  put($("acts"),[seen,star,rd,!!next],()=>[E("button",{class:"btn star"+(star?" on":""),"aria-pressed":String(star),"data-f":"star",onclick:()=>mark({star:!star})},icon("star"),"Favourite"),rd||seen&&!star&&!has(v)?E("button",{class:"btn "+(seen?"on":"go"),"aria-pressed":String(seen),"data-f":"seen",onclick:()=>mark({seen:!seen},!seen)},icon("check"),"Seen"):next?E("button",{class:"btn go","data-f":"seen",onclick:()=>step(R.next)},"Next",icon("right")):null]);
+  const same=D.videos.filter(x=>x.reel===v.reel&&x.v[0]===v.v[0]&&x.t<v.t&&has(x)).sort((a,b)=>b.t-a.t)[0];
+  put($("about"),[v.changes,v.size,v.t,D.app.drive&&v.drive,same&&same.pick.notes],()=>[v.changes.length?fold("changes","What changed",E("ul",{},v.changes.map(x=>E("li",{},cap(x))))):null,same?fold("before","Your notes on "+same.v,...same.pick.notes.map(x=>E("p",{style:"white-space:pre-wrap;padding:3px 0"},x.text))):null,
    E("p",{class:"soft small",style:"padding-top:12px"},[time(v.t).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}),Math.round(v.size/1e6)+" MB",D.app.drive?v.drive==null?"Drive not checked":v.drive?"In Google Drive":"Not in Google Drive":null].filter(Boolean).join(" · "))]);
  },
  favourites(){
@@ -216,7 +262,7 @@ function render(){
  if(R.view==="review"&&!R.file){const v=bySlug(R.arg);if(v)R.file=v.file;else{location.replace("#/overview");return}}
  document.title=(R.view==="review"&&vid(R.file)?"Reel "+vid(R.file).reel+" "+vid(R.file).v+" · ":"")+D.app.title;
  warn(!D.found?D.app.missing:D.picks_bad?"The file with your notes can't be read, so nothing is saved right now. Your text stays in this window.":"");
- side();VIEWS[R.view]();for(const f of text.keys()){const n=note(f);if(n.failed&&n.now!==n.base&&Date.now()-n.tried>10000)keep(f)} // not on every answer, only now and then
+ side();outbox();VIEWS[R.view]();for(const f of text.keys()){const n=note(f);if(n.failed&&n.now!==n.base&&Date.now()-n.tried>10000)keep(f)} // not on every answer, only now and then
  if(scrollY!==y)scrollTo(0,y);
 }
 

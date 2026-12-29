@@ -15,6 +15,7 @@ Decoded video is huge: one 6K frame at 16 bits is about 150 MB. A dozen harmless
    resolve-bake guard --log heavy.log -- python bake.py shot3
    ```
    It waits for its turn and for a calm computer, then stops the job over 3 GB, over 3 GB of swap or under 20 % free memory. Exit code 75 means it was stopped: make the job smaller, don't start it again as it is. Don't put a guarded command inside another one.
+   Add `--first` when a person is waiting for this job: it goes ahead of everything that only waits. Measure before you speed anything up. In one long session, most of the time between a note and the new video was the job standing in line behind other videos, not rendering.
 3. **One shot per process.** Memory is given back between shots, and after a crash you lose one shot.
 4. **Tell subagents the same rules** in their instructions. They don't know what else is running.
 5. **Stop at the first warning.** Rising swap comes minutes before a freeze.

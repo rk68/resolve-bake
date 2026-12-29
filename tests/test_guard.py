@@ -61,3 +61,30 @@ def test_second_job_waits_even_if_the_first_guard_is_gone(tmp_path):
 def test_does_not_start_on_a_busy_computer(tmp_path):
     with pytest.raises(BakeError, match="calm"):
         guard.run(["true"], Limits(start_load=-1), patience=.2, slot=tmp_path / "slot", every=.1)
+
+
+@mac
+def test_first_passes_the_waiting_jobs_but_not_the_running_one(tmp_path):
+    slot, done = tmp_path / "slot", tmp_path / "done"
+    code = ("import sys; from resolve_bake import guard; from resolve_bake.guard import Limits; L = Limits(start_free=0, start_swap_mb=1e9, start_load=1e9, free=0, swap_mb=1e9); "
+            "guard.run([sys.executable, '-c', 'import sys, time; time.sleep(float(sys.argv[3])); open(sys.argv[1], chr(97)).write(sys.argv[2])', sys.argv[2], sys.argv[3], sys.argv[4]], "
+            "L, slot=sys.argv[1], every=.1, first=sys.argv[5] == '1')")
+
+    def job(name, seconds, first):
+        return subprocess.Popen([sys.executable, "-c", code, str(slot), str(done), name, str(seconds), first])
+
+    def until(ok):
+        end = time.monotonic() + 15
+        while not ok():
+            assert time.monotonic() < end
+            time.sleep(.05)
+    queue = tmp_path / "slot.queue"
+    jobs = [job("a", 3, "0")]
+    until(lambda: queue.exists() and not list(queue.glob("[01]-*")) and guard._out("pgrep", "-f", str(done)))  # a runs
+    for n, (name, first) in enumerate([("x", "0"), ("b", "0"), ("c", "0"), ("d", "1"), ("e", "1")], 1):
+        jobs.append(job(name, 0, first))
+        until(lambda: len(list(queue.glob("[01]-*"))) == n)
+    jobs[1].kill()  # its place in the queue must not block the others
+    assert [j.wait(30) for j in jobs[2:]] == [0] * 4 and jobs[0].wait() == 0
+    assert done.read_text() == "adebc"
+    assert not list(queue.iterdir())

@@ -32,7 +32,13 @@ Make a table: shot, frames, clip, part of the clip, movement, effect, look. Then
 - The first two seconds show the strongest shot or the effect itself.
 - Nobody who asked to be left out, and no stranger's face up close.
 
-Show a sheet of single frames if the choice of clips is the risky part.
+Then make one picture of the plan and send it before you build:
+
+```
+resolve-bake plan plan.csv plan.jpg --title "Version B"
+```
+
+Don't wait for an answer, keep building. A wrong clip is the most common reason for another round, and it takes the user five seconds to spot on this picture. Fix what the command names: gaps, shots longer than their clip, repeated frames, a shot that ends nearly black.
 
 ## 4. Build
 
@@ -44,8 +50,10 @@ Show a sheet of single frames if the choice of clips is the risky part.
 
 ## 5. Check and show
 
-Run `check-video` on the finished file. Send a small preview before any full-size export. Say what you did not check: a script can read frames and timing, not how it feels to watch.
+Run `check-video` on the finished file, and show nothing before that: the checks are a small part of the waiting time and save whole rounds. Send a small preview before any full-size export. Say what you did not check: a script can read frames and timing, not how it feels to watch.
 
 ## Variants
+
+The user's notes go before new variants: start those jobs with `resolve-bake guard --first`.
 
 When asked for several, change one thing per variant (order, clips, look or effect) and say which. When the user likes one and dislikes a single shot, change only that shot and prove the rest is the same with `resolve-bake compare`.

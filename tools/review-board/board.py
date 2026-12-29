@@ -1,6 +1,7 @@
 """A small dashboard for reviewing many versions of many videos, on this computer only.
 
     python board.py config.json
+    python board.py config.json --wait      waits until you press "Send all notes", prints them and stops
 
 It reads a folder of previews, a checklist and a progress file, and writes nothing but its own data folder:
 picks.json (stars, notes, what you have seen) and the poster pictures. Standard library only; ffmpeg makes the posters.
@@ -58,7 +59,9 @@ def read_config(path):
 # ---------- picks: stars and notes ----------
 
 class Picks:
-    """One JSON file, preview name -> {star, note, seen, ...}. Entries are only added to, never dropped or reordered."""
+    """One JSON file, preview name -> {star, notes, note, seen, ...}. Entries are only added to, never dropped or reordered.
+
+    notes: what was added, oldest first; "sent" is when it went out. note: the draft that is still in the text field."""
 
     def __init__(self, path, ticks=()):
         self.path, self.lock = Path(path), threading.Lock()
@@ -80,21 +83,96 @@ class Picks:
         change = {k: bool(v) for k, v in new.items() if k in self.flags}
         if "note" in new:
             change["note"] = str(new["note"])[:10000]
+        add = None
+        if new.get("add") is not None:
+            add = {"id": str(new["add"]["id"])[:40], "t": now, "text": str(new["add"]["text"]).strip()[:10000]}
+            if not add["text"]:
+                raise KeyError("empty note")
         with self.lock:
             picks = self.read()
-            entry = picks.setdefault(name, {"star": False, "note": ""})
+            entry = picks[name] = with_notes(picks.get(name, {"star": False, "note": ""}))
             entry.update(change)
+            if add:
+                if all(x["id"] != add["id"] for x in entry["notes"]):  # sent twice because the first answer got lost
+                    entry["notes"].append(add)
+                entry["note"] = ""
+            for x in [x for x in entry["notes"] if x["id"] == new.get("back") and not x.get("sent")]:  # back into the text field
+                entry["notes"].remove(x)
+                entry["note"] = "\n".join(t for t in (entry["note"].rstrip(), x["text"]) if t)
             if "seen" in change:
                 entry["seen_at"] = now
-            if set(change) - {"seen"}:
+            if add or set(change) - {"seen", "note"}:
                 entry["time"] = now
-            part = self.path.with_name(self.path.name + ".new")
-            with open(part, "w") as f:
-                json.dump(picks, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(part, self.path)
+            self.write(picks)
         return entry
+
+    def send(self, now=None):
+        """Everything that waits goes out together. Returns how many notes that were."""
+        now, sent = time.time() if now is None else now, 0
+        with self.lock:
+            picks = self.read()
+            for name in picks:
+                picks[name] = with_notes(picks[name])
+                for x in picks[name]["notes"]:
+                    if not x.get("sent"):
+                        x["sent"] = now
+                        sent += 1
+            if sent:
+                self.write(picks)
+        return sent
+
+    def write(self, picks):
+        part = self.path.with_name(self.path.name + ".new")
+        with open(part, "w") as f:
+            json.dump(picks, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, self.path)
+
+
+def with_notes(entry):
+    """A copy with a list of notes. From before there was one, a note counts as sent."""
+    entry = dict(entry)
+    if isinstance(entry.get("notes"), list):
+        entry["notes"] = list(entry["notes"])
+    else:
+        text, t = str(entry.get("note") or "").strip(), entry.get("time") or 1
+        entry["notes"], entry["note"] = [{"id": "first", "t": t, "text": text, "sent": t}] if text else [], ""
+    return entry
+
+
+def news(picks):
+    """Key -> line to print, for every note that was sent and every star."""
+    out = {}
+    for name, entry in picks.items():
+        for x in with_notes(entry)["notes"]:
+            if x.get("sent"):
+                out[f"{name}|{x['id']}|{x['t']}"] = f"NOTE | {name} | {x['text']}"
+        if entry.get("star"):
+            out[f"{name}|star"] = f"STAR | {name}"
+    return out
+
+
+def wait_for_notes(picks, seen_file, every=5, calm=8):
+    """Returns what is new, once a note has been sent and nothing has changed for some seconds. Stars alone don't end the wait, they come along with
+    the next notes. The first time, everything that is already there counts as known."""
+    try:
+        seen = set(json.loads(seen_file.read_text()))
+    except FileNotFoundError:
+        seen = set(news(picks.read()))
+        seen_file.write_text(json.dumps(sorted(seen)))
+    last, since = None, 0
+    while True:
+        try:
+            now = {k: v for k, v in news(picks.read()).items() if k not in seen}
+        except (OSError, ValueError):
+            now = {}  # damaged or not readable for a moment: look again
+        if set(now) != last:
+            last, since = set(now), time.monotonic()
+        if any(v.startswith("NOTE") for v in now.values()) and time.monotonic() - since >= calm:
+            seen_file.write_text(json.dumps(sorted(seen | set(now))))
+            return [now[k] for k in sorted(now)]
+        time.sleep(every)
 
 
 # ---------- checklist ----------
@@ -197,7 +275,7 @@ def columns(videos, checklist, now):
     for line in version_lines(finished):
         for v in line:
             p, newest = v["pick"], v is line[-1]
-            note, star = bool((p.get("note") or "").strip()), bool(p.get("star"))
+            note, star = bool(with_notes(p)["notes"]), bool(p.get("star"))
             if not newest:
                 replaced[v["file"]] = line[-1]["v"]
             if star or newest and (note or p.get("seen")):
@@ -394,7 +472,7 @@ class Board:
         said, full, d = changes(checklist), self.full(), self.drive
         videos = [{**f, "full": f["file"] in full, "fulldrive": d["full"].get(f["file"], False) if d["ok"] else None,
                    "drive": d["previews"].get(f["file"]) if d["ok"] else None, "poster": (self.posters / f"{k}.jpg").exists(),
-                   "pick": picks.get(f["file"], {}), "changes": said.get((f["reel"], f["v"]), [])} for k, f in self.files().items()]
+                   "pick": with_notes(picks.get(f["file"], {})), "changes": said.get((f["reel"], f["v"]), [])} for k, f in self.files().items()]
         videos.sort(key=lambda v: (v["reel"], v["v"]))
         app = {"title": self.c["title"], "drive": bool(self.c["drive_db"]), "missing": "The folder with the previews can't be found.",
                "ticks": self.c["ticks"], "figures": [], "tables": []}
@@ -470,31 +548,43 @@ def handler(board, port):
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             if (self.headers.get("Host", "") not in hosts or self.headers.get("Origin", "") not in ["http://" + h for h in hosts]
-                    or not 0 <= n <= 60000 or self.path != "/pick"):
+                    or not 0 <= n <= 60000 or self.path not in ("/pick", "/send")):
                 self.close_connection = True
                 return self.answer(b"no", code=403)
+            body = self.rfile.read(n)
             try:
-                new = json.loads(self.rfile.read(n))
-                name = board.files()[new["id"]]["file"]
-            except (ValueError, KeyError, TypeError):
+                if self.path == "/send":
+                    done = {"sent": board.picks.send()}
+                else:
+                    try:
+                        new = json.loads(body)
+                        name = board.files()[new["id"]]["file"]
+                    except (ValueError, KeyError, TypeError):
+                        return self.answer(b"bad", code=400)
+                    done = {"pick": board.picks.change(name, new)}
+            except (KeyError, TypeError):
                 return self.answer(b"bad", code=400)
-            try:
-                board.picks.change(name, new)
             except (OSError, ValueError):
                 return self.answer(b"the picks file can't be read or written", code=500)
-            return self.answer(b"{}", "application/json")
+            return self.answer(json.dumps(done).encode(), "application/json")
 
     return Handler
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
-        sys.exit("usage: python board.py config.json")
+    if len(sys.argv) not in (2, 3) or sys.argv[1].startswith("-") or sys.argv[2:] not in ([], ["--wait"]):
+        sys.exit("usage: python board.py config.json [--wait]")
     try:
         config = read_config(sys.argv[1])
     except (OSError, ValueError) as e:
         sys.exit(f"can't use {sys.argv[1]}: {e}")
     board = Board(config)
+    if sys.argv[2:]:
+        try:
+            print("\n".join(wait_for_notes(board.picks, config["data"] / "notes_seen.json")))
+        except KeyboardInterrupt:
+            pass
+        return
     server = http.server.ThreadingHTTPServer(("127.0.0.1", config["port"]), handler(board, config["port"]))
     threading.Thread(target=board.background, daemon=True).start()
     print(f"open http://127.0.0.1:{config['port']}  (Ctrl-C stops it)", flush=True)

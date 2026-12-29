@@ -102,11 +102,16 @@ def parser():
     s = add("still", "which shots look like a photo", "video", span=False)
     s.add_argument("--cuts", type=whole, help="frames where new shots start (default: finds them)")
     s.add_argument("--least", type=float, default=12., help="percent of the lit picture that must change")
+    s = add("plan", "one picture of the clips you plan to use, before anything is built", "plan", "out", span=False)
+    s.add_argument("--title", default="", help="line at the top of the picture")
+    s.add_argument("--lut", help=".cube file, to see log footage in normal colours")
+    s.add_argument("--columns", type=int, default=4)
     s = add("guard", "run a heavy command alone, and stop it before the memory runs out (macOS)", span=False)
     s.add_argument("--job-mb", type=float, default=3000, help="most memory the command may use")
     s.add_argument("--swap-mb", type=float, default=3000, help="stop when the computer swaps more than this")
     s.add_argument("--free", type=float, default=20, help="stop when less than this percent of the memory is free")
     s.add_argument("--patience", type=float, default=900, help="seconds to wait for its turn, and again for a calm computer")
+    s.add_argument("--first", action="store_true", help="go ahead of the jobs that are waiting, for work someone is waiting for")
     s.add_argument("--log", help="add a line about the job to this file")
     s.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command to run")
     s = add("export", "upload copies from a master, checked against it", "master", "folder", span=False)
@@ -117,7 +122,7 @@ def parser():
 
 
 def work(a):
-    from . import align, check, compare, denoise, export, facelight, focus, glow, guard, melt, person, rewind, stale, still, streaks, video
+    from . import align, check, compare, denoise, export, facelight, focus, glow, guard, melt, person, plan, rewind, stale, still, streaks, video
     placement = lambda f: align.Placement.load(f) if f else None
     if getattr(a, "placement", None) and a.timeline_start is None:
         raise BakeError("--placement also needs --timeline-start")
@@ -184,11 +189,17 @@ def work(a):
             for first, last, share, verdict in r:
                 print(f"{first:6}-{last:<6} {'' if share is None else f'{share:.1f} %':>7}  {verdict}")
             return int(any(v == "looks like a photo" for *_, v in r))
+        case "plan":
+            shots, problems = plan.sheet(a.plan, a.out, a.title, a.lut, a.columns)
+            print(f"{a.out}: {len(shots)} shots, {sum(s.frames for s in shots)} frames")
+            for p in problems:
+                print(p)
+            return int(bool(problems))
         case "guard":
             command = a.command[a.command[:1] == ["--"]:]
             if not command:
                 raise BakeError("Give the command to run after --")
-            return guard.run(command, guard.Limits(job_mb=a.job_mb, swap_mb=a.swap_mb, free=a.free), a.patience, log=a.log)
+            return guard.run(command, guard.Limits(job_mb=a.job_mb, swap_mb=a.swap_mb, free=a.free), a.patience, log=a.log, first=a.first)
         case "export":
             out = Path(a.folder)
             out.mkdir(parents=True, exist_ok=True)
