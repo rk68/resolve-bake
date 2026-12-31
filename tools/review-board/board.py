@@ -1,10 +1,10 @@
-"""A small dashboard for reviewing many versions of many videos, on this computer only.
+"""Rushes: a small dashboard for reviewing many versions of many videos, on this computer only.
 
     python board.py config.json
     python board.py config.json --wait      waits until you press "Send all notes", prints them and stops
 
 It reads a folder of previews, a checklist and a progress file, and writes nothing but its own data folder:
-picks.json (stars, notes, what you have seen) and the poster pictures. Standard library only; ffmpeg makes the posters.
+picks.json (stars, notes, what you have seen, what can go), drops.json (planned versions you don't want) and the poster pictures. Standard library only; ffmpeg makes the posters.
 """
 import datetime
 import hashlib
@@ -24,12 +24,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULTS = {
-    "title": "Review board",
+    "title": "Rushes",
     "port": 8790,
     "previews": "previews",
     "older": None,  # a second folder with previews, for versions you moved out of the way; they are shown all the same
     "checklist": "checklist.md",
     "progress": "progress.json",
+    "songs": None,  # a JSON file, reel -> {start of a version name: song}; the page of a reel is then grouped by song
     "data": "board-data",
     # what a preview is called; needs the groups reel, version and name
     "pattern": r"r(?P<reel>\d+) (?P<version>[A-Z]\d*[a-z]?) - (?P<name>.+)\.mp4$",
@@ -51,22 +52,42 @@ def read_config(path):
     if unknown:
         raise ValueError("unknown settings: " + ", ".join(sorted(unknown)))
     c = {**DEFAULTS, **given}
-    for k in ("previews", "older", "checklist", "progress", "data", "full_quality", "drive_db"):
+    for k in ("previews", "older", "checklist", "progress", "songs", "data", "full_quality", "drive_db"):
         if c[k]:
             c[k] = path.parent / Path(c[k]).expanduser()
     return c
 
 
+def write_json(path, value):
+    """Whole or not at all."""
+    part = path.with_name(path.name + ".new")
+    with open(part, "w") as f:
+        json.dump(value, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, path)
+
+
+def moment(x):
+    """Seconds into the video, or None for the whole video."""
+    if x is None:
+        return None
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        raise TypeError(x)
+    return round(min(max(x, 0), 36000), 3)
+
+
 # ---------- picks: stars and notes ----------
 
 class Picks:
-    """One JSON file, preview name -> {star, notes, note, seen, hidden, ...}. Entries are only added to, never dropped or reordered.
+    """One JSON file, preview name -> {star, notes, note, seen, hidden, trash, ...}. Entries are only added to, never dropped or reordered.
 
-    notes: what was added, oldest first; "sent" is when it went out. note: the draft that is still in the text field."""
+    notes: what was added, oldest first; "sent" is when it went out. note: the draft that is still in the text field.
+    "at" and note_at: the frame a note is about, in seconds. trash: marked for deletion, which is all this does; no file is ever deleted here."""
 
     def __init__(self, path, ticks=()):
         self.path, self.lock = Path(path), threading.Lock()
-        self.flags = {"star", "seen", "hidden", *ticks}
+        self.flags = {"star", "seen", "hidden", "trash", *ticks}
 
     def read(self):
         """A missing file means no picks yet. A damaged one raises, so that it is never replaced by an empty one."""
@@ -84,9 +105,11 @@ class Picks:
         change = {k: bool(v) for k, v in new.items() if k in self.flags}
         if "note" in new:
             change["note"] = str(new["note"])[:10000]
+        if "note_at" in new:
+            change["note_at"] = moment(new["note_at"])
         add = None
         if new.get("add") is not None:
-            add = {"id": str(new["add"]["id"])[:40], "t": now, "text": str(new["add"]["text"]).strip()[:10000]}
+            add = {"id": str(new["add"]["id"])[:40], "t": now, "text": str(new["add"]["text"]).strip()[:10000], "at": moment(new["add"].get("at"))}
             if not add["text"]:
                 raise KeyError("empty note")
         with self.lock:
@@ -96,13 +119,16 @@ class Picks:
             if add:
                 if all(x["id"] != add["id"] for x in entry["notes"]):  # sent twice because the first answer got lost
                     entry["notes"].append(add)
-                entry["note"] = ""
+                entry["note"], entry["note_at"] = "", None
             for x in [x for x in entry["notes"] if x["id"] == new.get("back") and not x.get("sent")]:  # back into the text field
                 entry["notes"].remove(x)
                 entry["note"] = "\n".join(t for t in (entry["note"].rstrip(), x["text"]) if t)
+                entry["note_at"] = x.get("at")
             if "seen" in change:
                 entry["seen_at"] = now
-            if add or set(change) - {"seen", "note", "hidden"}:
+            if "trash" in change:
+                entry["trash_at"] = now
+            if add or set(change) - {"seen", "note", "note_at", "hidden", "trash"}:
                 entry["time"] = now
             self.write(picks)
         return entry
@@ -123,12 +149,7 @@ class Picks:
         return sent
 
     def write(self, picks):
-        part = self.path.with_name(self.path.name + ".new")
-        with open(part, "w") as f:
-            json.dump(picks, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(part, self.path)
+        write_json(self.path, picks)
 
 
 def with_notes(entry):
@@ -142,35 +163,64 @@ def with_notes(entry):
     return entry
 
 
-def news(picks):
-    """Key -> line to print, for every note that was sent and every star."""
+class Drops:
+    """Versions on the checklist that shall not be made: "2 B" -> {name, t}."""
+
+    def __init__(self, path):
+        self.path, self.lock = Path(path), threading.Lock()
+
+    def read(self):
+        try:
+            return json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return {}
+
+    def change(self, key, name, on, now=None):
+        if not re.fullmatch(r"\d+ [A-Z]\d*[a-z]?( [A-Z]\d*[a-z]?)*", key):
+            raise KeyError(key)
+        with self.lock:
+            drops = self.read()
+            drops.pop(key, None)
+            if on:
+                drops[key] = {"name": str(name)[:300], "t": time.time() if now is None else now}
+            write_json(self.path, drops)
+        return drops
+
+
+def news(picks, drops=None):
+    """Key -> line to print, for every note that was sent, every star, every mark for deletion and every version that shall not be made."""
     out = {}
     for name, entry in picks.items():
         for x in with_notes(entry)["notes"]:
             if x.get("sent"):
-                out[f"{name}|{x['id']}|{x['t']}"] = f"NOTE | {name} | {x['text']}"
+                out[f"{name}|{x['id']}|{x['t']}"] = f"NOTE | {name} | " + (f"[at {x['at']:.2f} s] " if x.get("at") is not None else "") + x["text"]
         if entry.get("star"):
             out[f"{name}|star"] = f"STAR | {name}"
+        if entry.get("trash"):
+            out[f"{name}|trash|{entry.get('trash_at')}"] = f"DELETE? | {name}"
+    for key, x in (drops or {}).items():
+        out[f"{key}|drop|{x['t']}"] = f"DON'T MAKE | {key} | {x['name']}"
     return out
 
 
-def wait_for_notes(picks, seen_file, every=5, calm=8):
-    """Returns what is new, once a note has been sent and nothing has changed for some seconds. Stars alone don't end the wait, they come along with
-    the next notes. The first time, everything that is already there counts as known."""
+def wait_for_notes(picks, seen_file, every=5, calm=8, drops=None, calm_marks=60):
+    """Returns what is new, once a note has been sent and nothing has changed for some seconds. Marks (to delete, not to make) need a longer calm, as
+    they come in rows. Stars alone don't end the wait, they come along with the next notes. The first time, everything that is already there counts as known."""
     try:
         seen = set(json.loads(seen_file.read_text()))
     except FileNotFoundError:
-        seen = set(news(picks.read()))
+        seen = set(news(picks.read(), drops and drops.read()))
         seen_file.write_text(json.dumps(sorted(seen)))
     last, since = None, 0
     while True:
         try:
-            now = {k: v for k, v in news(picks.read()).items() if k not in seen}
+            now = {k: v for k, v in news(picks.read(), drops and drops.read()).items() if k not in seen}
         except (OSError, ValueError):
             now = {}  # damaged or not readable for a moment: look again
         if set(now) != last:
             last, since = set(now), time.monotonic()
-        if any(v.startswith("NOTE") for v in now.values()) and time.monotonic() - since >= calm:
+        quiet = time.monotonic() - since
+        if any(v.startswith("NOTE") and quiet >= calm or v.startswith(("DELETE?", "DON'T MAKE")) and quiet >= calm_marks for v in now.values()):
             seen_file.write_text(json.dumps(sorted(seen | set(now))))
             return [now[k] for k in sorted(now)]
         time.sleep(every)
@@ -233,6 +283,12 @@ def changes(checklist):
     return out
 
 
+def song(songs, reel, version):
+    """The longest start of the version name that has a song wins, "*" is the rest."""
+    s = songs.get(str(reel), {})
+    return s.get(max((k for k in s if k != "*" and version.startswith(k)), key=len, default="*"))
+
+
 # ---------- the four columns ----------
 
 def version_lines(videos):
@@ -253,8 +309,8 @@ def version_lines(videos):
     return out
 
 
-def columns(videos, checklist, now):
-    """Ready for review = finished, newest of its line, and no star, no note, not marked as seen and not hidden."""
+def columns(videos, checklist, now, drops=()):
+    """Ready for review = finished, newest of its line, and no star, no note, not marked as seen and not hidden. What is marked for deletion counts as gone."""
     todo, doing, making = [], [], set()
     for s in checklist["sections"]:
         reel = reel_of(s)
@@ -267,12 +323,12 @@ def columns(videos, checklist, now):
             if line["state"] == "NOW":
                 doing.append(card)
                 making |= {(reel, v) for v in versions}
-            else:
+            elif f"{reel} {card['v']}" not in drops:
                 todo.append(card)
     todo.sort(key=lambda c: not c["next"])
     ready, reviewed, replaced = [], [], {}
     # a file that is still on the list as NOW, or was written to seconds ago, isn't finished
-    finished = [v for v in videos if (v["reel"], v["v"]) not in making and now - v["t"] > 20]
+    finished = [v for v in videos if (v["reel"], v["v"]) not in making and now - v["t"] > 20 and not v["pick"].get("trash")]
     for line in version_lines(finished):
         for v in line:
             p, newest = v["pick"], v is line[-1]
@@ -362,6 +418,7 @@ class Board:
         self.posters = config["data"] / "posters"
         self.posters.mkdir(parents=True, exist_ok=True)
         self.picks = Picks(config["data"] / "picks.json", [k for k, _ in config["ticks"]])
+        self.drops = Drops(config["data"] / "drops.json")
         self.sums_file = config["data"] / "md5.json"
         try:
             self.sums = json.loads(self.sums_file.read_text())
@@ -432,7 +489,7 @@ class Board:
         for i, at in enumerate(("1", "4", "8")):
             tmp = self.posters / f"{key}.{i}.tmp.jpg"
             subprocess.run([*self.c["poster_command"], "ffmpeg", "-v", "error", "-y", "-threads", "1", "-ss", at, "-i", str(path),
-                            "-frames:v", "1", "-threads", "1", "-vf", "scale=560:-2", str(tmp)], timeout=900, capture_output=True, stdin=subprocess.DEVNULL)
+                            "-frames:v", "1", "-threads", "1", "-vf", "scale=560:-2", str(tmp)], timeout=120, capture_output=True, stdin=subprocess.DEVNULL)
             if tmp.exists():
                 made.append(tmp)
         made.sort(key=os.path.getsize)
@@ -440,6 +497,12 @@ class Board:
             os.replace(made.pop(), self.posters / f"{key}.jpg")
         for tmp in made:
             tmp.unlink()
+
+    def songs(self):
+        try:
+            return json.loads(self.c["songs"].read_text()) if self.c["songs"] else {}
+        except (OSError, ValueError):
+            return {}
 
     def exports(self, picks, now):
         """How many favourites have their full-quality file, and how many of those are in Drive. None without such a folder, before the first
@@ -488,14 +551,19 @@ class Board:
             plan = progress(json.loads(self.c["progress"].read_text())["items"], now)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             plan = None
-        said, full, d = changes(checklist), self.full(), self.drive
+        try:
+            drops = self.drops.read()
+        except (OSError, ValueError):
+            drops, bad = {}, True
+        said, full, d, songs = changes(checklist), self.full(), self.drive, self.songs()
         videos = [{**f, "full": f["file"] in full, "fulldrive": d["full"].get(f["file"], False) if d["ok"] else None,
                    "drive": d["previews"].get(f["file"]) if d["ok"] else None, "poster": (self.posters / f"{k}.jpg").exists(),
-                   "pick": with_notes(picks.get(f["file"], {})), "changes": said.get((f["reel"], f["v"]), [])} for k, f in self.files().items()]
+                   "pick": with_notes(picks.get(f["file"], {})), "changes": said.get((f["reel"], f["v"]), []), "song": song(songs, f["reel"], f["v"])} for k, f in self.files().items()]
         videos.sort(key=lambda v: (v["reel"], v["v"]))
         app = {"title": self.c["title"], "drive": bool(self.c["drive_db"]), "missing": "The folder with the previews can't be found.",
                "ticks": self.c["ticks"], "figures": [], "tables": []}
-        return {"app": app, "videos": videos, "checklist": checklist, "board": columns(videos, checklist, now), "plan": plan, "exports": self.exports(picks, now), "picks_bad": bad,
+        return {"app": app, "videos": videos, "checklist": checklist, "board": columns(videos, checklist, now, drops),
+                "drops": [{"key": k, **x} for k, x in drops.items()], "plan": plan, "exports": self.exports(picks, now), "picks_bad": bad,
                 "drive_at": d["at"], "drive_ok": d["ok"], "found": os.path.isdir(self.c["previews"]), "now": now}
 
 
@@ -567,13 +635,20 @@ def handler(board, port):
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             if (self.headers.get("Host", "") not in hosts or self.headers.get("Origin", "") not in ["http://" + h for h in hosts]
-                    or not 0 <= n <= 60000 or self.path not in ("/pick", "/send")):
+                    or not 0 <= n <= 60000 or self.path not in ("/pick", "/send", "/drop")):
                 self.close_connection = True
                 return self.answer(b"no", code=403)
             body = self.rfile.read(n)
             try:
                 if self.path == "/send":
                     done = {"sent": board.picks.send()}
+                elif self.path == "/drop":
+                    try:
+                        new = json.loads(body)
+                        key, name, on = str(new["key"]), new.get("name", ""), bool(new["on"])
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        return self.answer(b"bad", code=400)
+                    done = {"drops": board.drops.change(key, name, on)}
                 else:
                     try:
                         new = json.loads(body)
@@ -600,10 +675,11 @@ def main():
     board = Board(config)
     if sys.argv[2:]:
         try:
-            print("\n".join(wait_for_notes(board.picks, config["data"] / "notes_seen.json")))
+            print("\n".join(wait_for_notes(board.picks, config["data"] / "notes_seen.json", drops=board.drops)))
         except KeyboardInterrupt:
             pass
         return
+    http.server.ThreadingHTTPServer.request_queue_size = 64  # a page full of pictures asks for many at once
     server = http.server.ThreadingHTTPServer(("127.0.0.1", config["port"]), handler(board, config["port"]))
     threading.Thread(target=board.background, daemon=True).start()
     print(f"open http://127.0.0.1:{config['port']}  (Ctrl-C stops it)", flush=True)

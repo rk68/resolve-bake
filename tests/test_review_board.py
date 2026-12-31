@@ -136,7 +136,7 @@ def test_notes_wait_until_all_are_sent(tmp_path):
     p.change("a.mp4", {"add": {"id": "n1", "text": " slower start "}}, now=6)
     p.change("a.mp4", {"add": {"id": "n1", "text": " slower start "}}, now=7)  # the answer got lost, so the page asks again
     p.change("b.mp4", {"add": {"id": "n2", "text": "other song"}, "star": True}, now=8)
-    assert p.read()["a.mp4"]["notes"] == [{"id": "n1", "t": 6, "text": "slower start"}]
+    assert p.read()["a.mp4"]["notes"] == [{"id": "n1", "t": 6, "text": "slower start", "at": None}]
     assert p.read()["a.mp4"]["note"] == ""
     p.change("b.mp4", {"note": "and shorter"}, now=9)
     assert p.change("b.mp4", {"back": "n2"}, now=9)["note"] == "and shorter\nother song"  # taken back to change it, nothing typed is lost
@@ -145,6 +145,63 @@ def test_notes_wait_until_all_are_sent(tmp_path):
     assert p.change("a.mp4", {"back": "n1"}, now=11)["notes"][0]["sent"] == 10  # too late to take it back
     assert p.send(now=12) == 0
     assert p.read()["old.mp4"]["notes"] == [{"id": "first", "t": 3, "text": "from before", "sent": 3}]
+
+
+def test_a_note_can_be_about_one_frame(tmp_path):
+    p = rb.Picks(tmp_path / "picks.json")
+    assert p.change("a.mp4", {"note": "dar", "note_at": 2.50049})["note_at"] == 2.5
+    e = p.change("a.mp4", {"add": {"id": "n1", "text": "darker", "at": 2.5}})
+    assert (e["notes"][0]["at"], e["note"], e["note_at"]) == (2.5, "", None)
+    e = p.change("a.mp4", {"back": "n1"})
+    assert (e["notes"], e["note"], e["note_at"]) == ([], "darker", 2.5)  # the frame comes back with the text
+    p.change("a.mp4", {"add": {"id": "n2", "text": "darker", "at": 2.5}})
+    p.send()
+    assert list(rb.news(p.read()).values()) == ["NOTE | a.mp4 | [at 2.50 s] darker"]
+    for wrong in ("x", float("nan"), True, [1]):
+        with pytest.raises(TypeError):
+            p.change("a.mp4", {"note_at": wrong})
+
+
+def test_a_mark_for_deletion_is_only_a_mark(tmp_path):
+    p = rb.Picks(tmp_path / "picks.json")
+    p.change("r1 A2.mp4", {"trash": True}, now=5)
+    assert rb.news(p.read()) == {"r1 A2.mp4|trash|5": "DELETE? | r1 A2.mp4"}
+    assert "time" not in p.read()["r1 A2.mp4"]  # not a review
+    assert ready([video(1, "A", 1), video(1, "A2", 2, trash=True)]) == ["r1 A"]  # as if the file were gone
+    p.change("r1 A2.mp4", {"trash": False}, now=6)
+    assert rb.news(p.read()) == {}
+
+
+def test_versions_that_shall_not_be_made(tmp_path):
+    d = rb.Drops(tmp_path / "drops.json")
+    assert d.read() == {}
+    d.change("2 B", "Cold", True, now=5)
+    assert d.read() == {"2 B": {"name": "Cold", "t": 5}}
+    todo = rb.columns([], rb.read_checklist(EXAMPLE), 0, d.read())["todo"]
+    assert [(c["reel"], c["v"]) for c in todo] == [(2, "A2"), (1, "B"), (None, "")]
+    assert rb.news({}, d.read()) == {"2 B|drop|5": "DON'T MAKE | 2 B | Cold"}
+    assert d.change("2 B", "", False) == {}
+    with pytest.raises(KeyError):
+        d.change("../x", "", True)
+
+
+def test_the_longest_match_names_the_song():
+    s = {"1": {"*": "Rain", "A": "Sun", "A2": "Snow"}}
+    assert [rb.song(s, 1, v) for v in ("A", "A2b", "B")] == ["Sun", "Snow", "Rain"]
+    assert rb.song(s, 2, "A") is None
+
+
+def test_marks_end_the_wait_after_a_longer_calm(tmp_path):
+    p, d, got = rb.Picks(tmp_path / "picks.json"), rb.Drops(tmp_path / "drops.json"), []
+    (tmp_path / "seen.json").write_text("[]")
+    t = threading.Thread(target=lambda: got.append(rb.wait_for_notes(p, tmp_path / "seen.json", .02, .05, d, .4)), daemon=True)
+    t.start()
+    p.change("a.mp4", {"trash": True})
+    d.change("2 B", "Cold", True)
+    t.join(.2)
+    assert t.is_alive()
+    t.join(5)
+    assert got == [["DON'T MAKE | 2 B | Cold", "DELETE? | a.mp4"]]
 
 
 def test_a_note_takes_it_out_of_ready_but_a_draft_does_not():
@@ -322,7 +379,14 @@ def test_server_saves_a_note_and_sends_part_of_a_video(server):
     assert json.loads(ask("POST", "/pick", json.dumps({"id": v["id"], "add": {"id": "n", "text": "slower"}}))[1])["pick"]["notes"][0]["text"] == "slower"
     assert ask("POST", "/pick", json.dumps({"id": v["id"], "add": {"id": "n", "text": " "}}))[0] == 400
     assert ask("POST", "/pick", json.dumps({"id": v["id"], "add": "x"}))[0] == 400
+    assert ask("POST", "/pick", json.dumps({"id": v["id"], "note_at": "x"}))[0] == 400
     assert json.loads(ask("POST", "/send", "{}")[1]) == {"sent": 1}
+    assert ask("POST", "/drop", json.dumps({"key": "2 B", "name": "Cold", "on": True}))[0] == 200
+    assert json.loads(ask("GET", "/data")[1])["drops"][0]["key"] == "2 B"
+    for body in ("[]", "{}", json.dumps({"key": "..", "on": True})):
+        assert ask("POST", "/drop", body)[0] == 400
+    assert ask("POST", "/pick", json.dumps({"id": v["id"], "trash": True}))[0] == 200
+    assert (folder / "previews" / v["file"]).exists()
     (folder / "board-data" / "picks.json").write_text("{broken")
     assert ask("POST", "/send", "{}")[0] == 500
     assert ask("POST", "/pick", json.dumps({"id": v["id"], "star": True}))[0] == 500
@@ -334,6 +398,7 @@ def test_server_refuses_strangers_and_other_files(server):
     assert ask("GET", "/data", Host="evil.example")[0] == 403
     assert ask("POST", "/pick", "{}", Origin="http://evil.example")[0] == 403
     assert ask("POST", "/send", "{}", Origin="http://evil.example")[0] == 403
+    assert ask("POST", "/drop", "{}", Origin="http://evil.example")[0] == 403
     assert ask("POST", "/pick", "[]")[0] == 400
     for path in ("/../secret.txt", "/video/../../secret.txt", "/poster/..%2f..%2fsecret.txt", "/config.json"):
         assert ask("GET", path)[0] == 404
